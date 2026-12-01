@@ -1,4 +1,7 @@
 #include "internal.h"
+#include "pragma_once_header.h"
+#include "pragma_once_header.h"
+#include "./pragma_once_header.h"
 
 #define API_VERSION 200
 #define FEATURE_ALPHA
@@ -40,6 +43,17 @@ int test_preproc_if_elif() {
     return 0;
 }
 
+int test_pragma_once() {
+    struct PragmaOnceStruct item;
+    item.id = 1;
+    item.value = PRAGMA_ONCE_MAGIC;
+
+    if (item.id == 1 && item.value == 42 && pragma_once_global == 77) {
+        return 1;
+    }
+    return 0;
+}
+
 int test_pipeline() {
     int local_buffer;
     int check_limit;
@@ -60,6 +74,10 @@ int test_pipeline() {
 
     if (!test_preproc_if_elif()) {
         return 2;
+    }
+
+    if (!test_pragma_once()) {
+        return 3;
     }
 
     return local_buffer; // Returns 128 (BUFFER_SCALE) as expected by run_tests.bat

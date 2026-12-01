@@ -18,6 +18,46 @@
 static char include_dirs[MAX_INCLUDE_DIRS][MAX_PATH_LEN];
 static int include_dir_count = 0;
 
+#define MAX_PRAGMA_ONCE 128
+
+static char pragma_once_files[MAX_PRAGMA_ONCE][MAX_PATH_LEN];
+static int pragma_once_count = 0;
+
+static void normalize_canonical_path(const char* path, char* out_canon, size_t max_len) {
+#ifdef _WIN32
+	if (_fullpath(out_canon, path, max_len) != NULL) {
+		for (size_t i = 0; out_canon[i] != '\0'; i++) {
+			out_canon[i] = (char)tolower((unsigned char)out_canon[i]);
+			if (out_canon[i] == '\\') out_canon[i] = '/';
+		}
+		return;
+	}
+#endif
+	strncpy(out_canon, path, max_len - 1);
+	out_canon[max_len - 1] = '\0';
+}
+
+static int is_pragma_once_marked(const char* filepath) {
+	char canon[MAX_PATH_LEN];
+	normalize_canonical_path(filepath, canon, sizeof(canon));
+	for (int i = 0; i < pragma_once_count; i++) {
+		if (strcmp(pragma_once_files[i], canon) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void mark_pragma_once(const char* filepath) {
+	if (is_pragma_once_marked(filepath)) return;
+	if (pragma_once_count >= MAX_PRAGMA_ONCE) {
+		fprintf(stderr, "Preprocessor Error: #pragma once registry limit exceeded.\n");
+		exit(1);
+	}
+	normalize_canonical_path(filepath, pragma_once_files[pragma_once_count], MAX_PATH_LEN);
+	pragma_once_count++;
+}
+
 void add_include_dir(const char* dir) {
 	if (!dir || include_dir_count >= MAX_INCLUDE_DIRS) return;
 	strncpy(include_dirs[include_dir_count], dir, MAX_PATH_LEN - 1);
@@ -729,7 +769,8 @@ static int evaluate_if_expression(const char* raw_expr) {
 // ------------------------------------------------------------------------
 // FILE STREAM DIRECTIVE & LINE PROCESSOR
 // ------------------------------------------------------------------------
-void process_file_stream(FILE* src, FILE* out, const char* current_dir) {
+void process_file_stream(FILE* src, FILE* out, const char* current_dir, const char* current_filepath)
+{
 	char line_buffer[MAX_LINE_LEN];
 
 	while (read_logical_line(src, line_buffer, sizeof(line_buffer))) {
@@ -793,9 +834,15 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir) {
 					exit(1);
 				}
 
+				// Skip header immediately if it was already included with #pragma once
+				if (is_pragma_once_marked(resolved_path)) {
+					fclose(inc_file);
+					continue;
+				}
+
 				char next_dir[MAX_PATH_LEN] = { 0 };
 				extract_parent_dir(resolved_path, next_dir, sizeof(next_dir));
-				process_file_stream(inc_file, out, next_dir);
+				process_file_stream(inc_file, out, next_dir, resolved_path);
 				fclose(inc_file);
 				continue;
 			}
@@ -924,6 +971,19 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir) {
 				continue;
 			}
 
+			// 10. #pragma once
+			if (strcmp(directive, "pragma") == 0) {
+				if (!should_emit_code()) continue;
+
+				char pragma_arg[MAX_NAME_LEN] = { 0 };
+				if (sscanf(walk, "%63s", pragma_arg) == 1 && strcmp(pragma_arg, "once") == 0) {
+					if (current_filepath && current_filepath[0] != '\0') {
+						mark_pragma_once(current_filepath);
+					}
+				}
+				continue;
+			}
+
 			continue;
 		}
 
@@ -952,7 +1012,8 @@ int run_preprocessor(const char* input_filename, const char* output_filename) {
 	extract_parent_dir(input_filename, root_dir, sizeof(root_dir));
 
 	if_stack_top = 0;
-	process_file_stream(src, out, root_dir);
+	pragma_once_count = 0;
+	process_file_stream(src, out, root_dir, input_filename);
 
 	if (if_stack_top > 0) {
 		fprintf(stderr, "Preprocessor Error: Unclosed conditional compilation block. Missing #endif.\n");
