@@ -181,11 +181,39 @@ void emit_global_variables(void) {
 static const char* reg_names_8[] = { "al", "cl", "dl" };
 
 // Track the current function's dynamic spilling offset allocation bounds
+#define MAX_SPILL_DEPTH 32
+
+// Track the current function's dynamic spilling offset allocation bounds
 static int spill_stack_offset = 0;
-static int spill_offsets[3] = { 0 }; // Stores stack offset for each spilled register (-1 if not spilled)
+static int spill_stack[3][MAX_SPILL_DEPTH];
+static int spill_depth[3] = { 0, 0, 0 };
 
 static int reg_map[3] = { 0 };
 static const char* reg_names[] = { "eax", "ecx", "edx" };
+
+static void reset_register_pool(void) {
+	for (int i = 0; i < 3; i++) {
+		reg_map[i] = 0;
+		spill_depth[i] = 0;
+	}
+}
+
+static int is_reg_spilled(int r) {
+	return (r >= 0 && r < 3 && spill_depth[r] > 0);
+}
+
+static void push_spill_slot(int r, int offset) {
+	if (spill_depth[r] >= MAX_SPILL_DEPTH) {
+		fprintf(stderr, "Backend Error: Per-register spill depth exceeded.\n");
+		exit(1);
+	}
+	spill_stack[r][spill_depth[r]++] = offset;
+}
+
+static int pop_spill_slot(int r) {
+	if (spill_depth[r] <= 0) return 0;
+	return spill_stack[r][--spill_depth[r]];
+}
 
 // --- NEW UNIVERSAL WIDTH PROTECTION HOOK ---
 const char* get_safe_reg_name(int r_idx, DataType type) {
@@ -208,15 +236,11 @@ const char* get_safe_reg_name(int r_idx, DataType type) {
 static int label_id = 0;
 int gen_label(void) { return label_id++; }
 
-// Tracks which register was explicitly spilled to handle automated recovery layers
-static int was_spilled[3] = { 0 };
-
 int allocate_register(void) {
 	// 1. STANDARD PASS: Check if a register is immediately available
 	for (int i = 0; i < 3; i++) {
 		if (!reg_map[i]) {
 			reg_map[i] = 1;
-			was_spilled[i] = 0;
 			return i;
 		}
 	}
@@ -230,30 +254,67 @@ int allocate_register(void) {
 		fprintf(stderr, "Backend Error: Register spill area exhausted.\n");
 		exit(1);
 	}
-	spill_offsets[victim] = spill_stack_offset;
+	push_spill_slot(victim, spill_stack_offset);
 
-	// Emit the physical assembly instruction to spill the register safely
+	// Emit the physical assembly instruction to spill the outer register safely
 	printf("    ; --- REGISTER SPILL OUT TRIGGERED --- \n");
 	printf("    mov dword ptr [ebp - %d], %s\n", spill_stack_offset, reg_names[victim]);
 
 	reg_map[victim] = 1;
-	was_spilled[victim] = 1;
 	return victim;
 }
 
 void free_register(int r) {
-	if (r >= 0 && r < 3) {
-		reg_map[r] = 0;
-		was_spilled[r] = 0;
-		spill_offsets[r] = 0;
+	if (r < 0 || r >= 3) return;
+
+	// If an outer expression's value was spilled underneath this register,
+	// immediately restore it so the outer expression still owns hardware register 'r'!
+	if (spill_depth[r] > 0) {
+		int saved_offset = pop_spill_slot(r);
+		printf("    ; --- REGISTER SPILL RESTORE ON FREE --- \n");
+		printf("    mov %s, dword ptr [ebp - %d]\n", reg_names[r], saved_offset);
+		reg_map[r] = 1;
 	}
+	else {
+		reg_map[r] = 0;
+	}
+}
+
+// Ensures a register's original content is restored if it was spilled to the stack frame
+int ensure_register_loaded(int r) {
+	if (r >= 0 && r < 3 && spill_depth[r] > 0) {
+		printf("    ; --- REGISTER UN-SPILL RECOVERY --- \n");
+		int saved_offset = pop_spill_slot(r);
+
+		// Find a free register that is NOT 'r'
+		for (int i = 0; i < 3; i++) {
+			if (!reg_map[i]) {
+				reg_map[i] = 1;
+				printf("    mov %s, dword ptr [ebp - %d]\n", reg_names[i], saved_offset);
+				return i;
+			}
+		}
+
+		// All 3 registers are currently occupied (the other operand is in 'r'!).
+		// Spill register 1 (ecx) instead of 'r' so we never collide with 'r'.
+		int alt_victim = (r == 1) ? 0 : 1;
+		spill_stack_offset += 4;
+		if (spill_stack_offset - spill_base_offset > MAX_SPILLS) {
+			fprintf(stderr, "Backend Error: Register spill area exhausted.\n");
+			exit(1);
+		}
+		push_spill_slot(alt_victim, spill_stack_offset);
+		printf("    mov dword ptr [ebp - %d], %s\n", spill_stack_offset, reg_names[alt_victim]);
+		printf("    mov %s, dword ptr [ebp - %d]\n", reg_names[alt_victim], saved_offset);
+		return alt_victim;
+	}
+	return r;
 }
 
 typedef struct { int cond_lbl; int end_lbl; } LoopFrame;
 static LoopFrame loop_stack[32];
 static int loop_stack_top = 0;
 
-int ensure_register_loaded(int r);
 
 static int get_array_element_size(DataType type) {
 	if (type.kind == TYPE_POINTER || type.base_type != NULL) {
@@ -348,13 +409,13 @@ static int emit_subscript_address(ASTNode* node, DataType* out_elem_type) {
 	int r_idx = node->right->int_val;
 
 	// Recover spilled operands safely without clobbering each other
-	if (r_base >= 0 && r_base < 3 && spill_offsets[r_base] > 0) {
+	if (r_base >= 0 && r_base < 3 && is_reg_spilled(r_base)) {
 		int saved = (r_idx >= 0 && r_idx < 3) ? reg_map[r_idx] : 0;
 		if (r_idx >= 0 && r_idx < 3) reg_map[r_idx] = 1;
 		r_base = ensure_register_loaded(r_base);
 		if (r_idx >= 0 && r_idx < 3) reg_map[r_idx] = saved;
 	}
-	if (r_idx >= 0 && r_idx < 3 && spill_offsets[r_idx] > 0) {
+	if (r_idx >= 0 && r_idx < 3 && is_reg_spilled(r_idx)) {
 		int saved = (r_base >= 0 && r_base < 3) ? reg_map[r_base] : 0;
 		if (r_base >= 0 && r_base < 3) reg_map[r_base] = 1;
 		r_idx = ensure_register_loaded(r_idx);
@@ -381,41 +442,6 @@ static int emit_subscript_address(ASTNode* node, DataType* out_elem_type) {
 		}
 	}
 	return r_base;
-}
-
-// Ensures a register's original content is restored if it was spilled to the stack frame
-int ensure_register_loaded(int r) {
-	if (r >= 0 && r < 3 && spill_offsets[r] > 0) {
-		printf("    ; --- REGISTER UN-SPILL RECOVERY --- \n");
-
-		int saved_offset = spill_offsets[r];
-		spill_offsets[r] = 0;
-		was_spilled[r] = 0;
-
-		// Find a free register that is NOT 'r'
-		for (int i = 0; i < 3; i++) {
-			if (!reg_map[i]) {
-				reg_map[i] = 1;
-				printf("    mov %s, dword ptr [ebp - %d]\n", reg_names[i], saved_offset);
-				return i;
-			}
-		}
-
-		// All 3 registers are currently occupied (meaning the other operand is in 'r'!).
-		// Spill register 1 (ecx) instead of 'r' (edx) so we never collide with 'r'!
-		int alt_victim = (r == 1) ? 0 : 1;
-		spill_stack_offset += 4;
-		if (spill_stack_offset - spill_base_offset > MAX_SPILLS) {
-			fprintf(stderr, "Backend Error: Register spill area exhausted.\n");
-			exit(1);
-		}
-		spill_offsets[alt_victim] = spill_stack_offset;
-		was_spilled[alt_victim] = 1;
-		printf("    mov dword ptr [ebp - %d], %s\n", spill_stack_offset, reg_names[alt_victim]);
-		printf("    mov %s, dword ptr [ebp - %d]\n", reg_names[alt_victim], saved_offset);
-		return alt_victim;
-	}
-	return r;
 }
 
 static int get_pointer_stride(DataType type) {
@@ -623,7 +649,7 @@ void emit_code(ASTNode* node) {
 		break;
 
 	case AST_FUNC_DECL: {
-		for (int i = 0; i < 3; i++) { reg_map[i] = 0; spill_offsets[i] = 0; }
+		reset_register_pool();
 
 		// --- FIXED: Start register spills safely BELOW the function's local variables ---
 		spill_base_offset = node->int_val;
@@ -800,13 +826,13 @@ void emit_code(ASTNode* node) {
 		int rr = node->right->int_val;
 
 		// 3. CRITICAL HOOK: Recover spilled operands safely without clobbering each other
-		if (rl >= 0 && rl < 3 && spill_offsets[rl] > 0) {
+		if (rl >= 0 && rl < 3 && is_reg_spilled(rl)) {
 			int saved_rr_state = (rr >= 0 && rr < 3) ? reg_map[rr] : 0;
 			if (rr >= 0 && rr < 3) reg_map[rr] = 1;
 			rl = ensure_register_loaded(rl);
 			if (rr >= 0 && rr < 3) reg_map[rr] = saved_rr_state;
 		}
-		if (rr >= 0 && rr < 3 && spill_offsets[rr] > 0) {
+		if (rr >= 0 && rr < 3 && is_reg_spilled(rr)) {
 			int saved_rl_state = (rl >= 0 && rl < 3) ? reg_map[rl] : 0;
 			if (rl >= 0 && rl < 3) reg_map[rl] = 1;
 			rr = ensure_register_loaded(rr);
@@ -1072,7 +1098,7 @@ void emit_code(ASTNode* node) {
 				printf("    mov dword ptr [ebp + %d], %s\n", left_sym->offset, reg_names[r_addr]);
 			}
 
-			free_register(r_addr);
+			node->int_val = r_addr;
 			return;
 		}
 
@@ -1499,7 +1525,7 @@ void emit_code(ASTNode* node) {
 		printf("$$L%d:\n", l_co);
 
 		// --- FIXED: Reset the scratch registers pool before evaluating loop iterations ---
-		for (int i = 0; i < 3; i++) { reg_map[i] = 0; spill_offsets[i] = 0; }
+		reset_register_pool();
 
 		emit_code(node->cond);
 		int r_cond = node->cond->int_val;
@@ -1520,7 +1546,7 @@ void emit_code(ASTNode* node) {
 		emit_code(node->body);
 
 		printf("$$L%d:\n", l_cond);
-		for (int i = 0; i < 3; i++) { reg_map[i] = 0; spill_offsets[i] = 0; }
+		reset_register_pool();
 
 		emit_code(node->cond);
 		int r_cond = ensure_register_loaded(node->cond->int_val);
@@ -1545,7 +1571,7 @@ void emit_code(ASTNode* node) {
 		printf("$$L%d:\n", l_co);
 
 		// Reset the scratch registers pool before evaluating loop iterations
-		for (int i = 0; i < 3; i++) { reg_map[i] = 0; spill_offsets[i] = 0; }
+		reset_register_pool();
 
 		if (node->cond) {
 			emit_code(node->cond);
@@ -1607,16 +1633,16 @@ void emit_code(ASTNode* node) {
 		// --- CALL-WIDE HIGHER SCOPE SAVE ---
 		// Backup the true global register context before evaluating any arguments.
 		int call_base_reg_map[3];
-		int call_base_spill_offsets[3];
-		int call_base_was_spilled[3];
+		int call_base_spill_depth[3];
+		int call_base_spill_stack[3][MAX_SPILL_DEPTH];
 		for (int i = 0; i < 3; i++) {
 			call_base_reg_map[i] = reg_map[i];
-			call_base_spill_offsets[i] = spill_offsets[i];
-			call_base_was_spilled[i] = was_spilled[i];
+			call_base_spill_depth[i] = spill_depth[i];
+			for (int d = 0; d < spill_depth[i]; d++) {
+				call_base_spill_stack[i][d] = spill_stack[i][d];
+			}
 		}
 
-		// Save any live caller-saved registers (eax, ecx, edx) BEFORE pushing call arguments
-		// so the callee arguments remain right at [esp + 0] when 'call' executes.
 		int saved_caller_regs[3] = { 0 };
 		for (int i = 0; i < 3; i++) {
 			if (call_base_reg_map[i]) {
@@ -1627,31 +1653,26 @@ void emit_code(ASTNode* node) {
 
 		int total_stack_bytes = 0;
 
-		// 2. Evaluate and IMMEDIATELY push arguments from Right to Left (Reverse order)
-		// Each argument tree is fully insulated from its sibling trees.
 		for (int i = count - 1; i >= 0; i--) {
 			ASTNode* curr_arg = args_array[i];
 
-			// Restore the compiler's base calling state *before* evaluating this argument.
 			for (int j = 0; j < 3; j++) {
 				reg_map[j] = call_base_reg_map[j];
-				spill_offsets[j] = call_base_spill_offsets[j];
-				was_spilled[j] = call_base_was_spilled[j];
+				spill_depth[j] = call_base_spill_depth[j];
+				for (int d = 0; d < spill_depth[j]; d++) {
+					spill_stack[j][d] = call_base_spill_stack[j][d];
+				}
 			}
 
-			// Generate assembly for the current argument expression line safely
 			emit_code(curr_arg);
-			int r_val = curr_arg->int_val;
-			r_val = ensure_register_loaded(r_val);
+			int r_val = ensure_register_loaded(curr_arg->int_val);
 
-			// Extract type details cleanly
 			DataTypeKind arg_kind = curr_arg->type.kind;
 			if (curr_arg->kind == AST_IDENT) {
 				Symbol* sym = lookup_symbol(curr_arg->name);
 				if (sym) arg_kind = sym->type.kind;
 			}
 
-			// Generate the physical push layouts immediately to protect the value on the stack frame
 			if (arg_kind == TYPE_FLOAT) {
 				printf("    movd xmm0, %s\n", reg_names[r_val]);
 				printf("    cvtss2sd xmm0, xmm0\n");
@@ -1664,18 +1685,17 @@ void emit_code(ASTNode* node) {
 				total_stack_bytes += 4;
 			}
 
-			// Free the scratch register now that its payload is insulated on the stack frame
 			free_register(r_val);
 		}
 
-		// 3. Complete restoration to baseline right before the call instruction step
 		for (int i = 0; i < 3; i++) {
 			reg_map[i] = call_base_reg_map[i];
-			spill_offsets[i] = call_base_spill_offsets[i];
-			was_spilled[i] = call_base_was_spilled[i];
+			spill_depth[i] = call_base_spill_depth[i];
+			for (int d = 0; d < spill_depth[i]; d++) {
+				spill_stack[i][d] = call_base_spill_stack[i][d];
+			}
 		}
 
-		// Execute the procedural jump statement (direct or indirect)
 		if (node->is_indirect) {
 			emit_code(node->right);
 			int r_fn = ensure_register_loaded(node->right->int_val);
@@ -1686,16 +1706,13 @@ void emit_code(ASTNode* node) {
 			printf("    call %s\n", node->name);
 		}
 
-		// Balance caller stack parameters space allocations immediately upon exit
 		if (total_stack_bytes > 0) {
 			printf("    add esp, %d\n", total_stack_bytes);
 		}
 
-		// Allocate a fresh register to capture the returned data
 		int r = allocate_register();
-		int r_was_spilled = was_spilled[r];
+		int r_was_spilled = is_reg_spilled(r);
 
-		// Determine if the called function returns a float
 		Symbol* func_sym = (!node->is_indirect) ? lookup_symbol(node->name) : NULL;
 		int returns_float = (node->type.kind == TYPE_FLOAT) ||
 			(func_sym && func_sym->type.kind == TYPE_FUNC && func_sym->type.base_type && func_sym->type.base_type->kind == TYPE_FLOAT);
@@ -1711,18 +1728,13 @@ void emit_code(ASTNode* node) {
 			printf("    mov %s, eax\n", reg_names[r]);
 		}
 
-		// 4. Restore saved caller-saved registers in reverse push order
 		if (r_was_spilled) {
-			// 'r' is edx (index 2), whose previous value was spilled to [ebp - spill_offsets[2]]
-			// and also pushed in saved_caller_regs[2]; discard the duplicate stack push for edx.
+			// Discard the duplicate push for 'r' since its live value was spilled to [ebp - ...]
+			// and will be restored automatically when free_register(r) runs.
 			for (int i = 2; i >= 0; i--) {
 				if (saved_caller_regs[i]) {
-					if (i == r) {
-						printf("    add esp, 4\n");
-					}
-					else {
-						printf("    pop %s\n", reg_names[i]);
-					}
+					if (i == r) printf("    add esp, 4\n");
+					else printf("    pop %s\n", reg_names[i]);
 				}
 			}
 		}

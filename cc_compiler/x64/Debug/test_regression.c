@@ -1498,6 +1498,32 @@ int test_initializer_lists() {
 	return 0;
 }
 
+#define FORMAT_PAIR(x, y) printf("x=%d, y=%d\n", x, y)
+
+int test_spill_and_chain_fixes() {
+	// 1. Deep expression tree forcing nested register spills across all 3 GPRs (eax, ecx, edx)
+	int a = 2, b = 3, c = 4, d = 5, e = 6, f = 7, g = 8, h = 9;
+	// ((2+3)*(4+5)) + ((6+7)*(8+9)) - ((2*3) + (4*5)) = (5*9) + (13*17) - (6 + 20) = 45 + 221 - 26 = 240
+	int deep = ((a + b) * (c + d)) + ((e + f) * (g + h)) - ((a * b) + (c * d));
+
+	// 2. Chained address-of pointer assignment (p2 = p1 = &target)
+	int target = 123;
+	int* p1;
+	int* p2;
+	p2 = p1 = &target;
+	*p2 += 7; // target becomes 130
+
+	// 3. Macro parameter name inside string literal ("x=%d, y=%d" must NOT expand x or y inside quotes)
+	FORMAT_PAIR(10, 20);
+
+	if (deep == 240 && *p1 == 130 && target == 130) {
+		printf("Spill Stack, Chained & Assign & Macro String Safety PASSED!\n");
+		return 1;
+	}
+	printf("Spill/Chain/Macro Test FAILED: deep=%d, target=%d\n", deep, target);
+	return 0;
+}
+
 int main()
 {
 	int result;
@@ -1675,13 +1701,14 @@ int main()
 	passed += test_bugfix_verify();
 	passed += test_multi_declarators();
 	passed += test_initializer_lists();
+	passed += test_spill_and_chain_fixes();
 
-	if (passed == 16) {
-		printf("ALL 16 BUGFIX TESTS PASSED!\n");
+	if (passed == 17) {
+		printf("ALL 17 BUGFIX TESTS PASSED!\n");
 		return 0;
 	}
 	else {
-		printf("SOME TESTS FAILED (%d / 16 passed)\n", passed);
+		printf("SOME TESTS FAILED (%d / 17 passed)\n", passed);
 		return 1;
 	}
 

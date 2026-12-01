@@ -142,8 +142,23 @@ static int read_logical_line(FILE* src, char* out_buf, int max_len) {
 void replace_parameters(const char* rep_body, char params[MAX_PARAMS][MAX_NAME_LEN], char args[MAX_PARAMS][MAX_LINE_LEN], int count, char* output) {
 	int i = 0, out_idx = 0;
 	int len = (int)strlen(rep_body);
+	int max_out = MAX_LINE_LEN * 2 - 1;
 
 	while (i < len) {
+		// Preserve string ("...") and character ('...') literals verbatim
+		if (rep_body[i] == '"' || rep_body[i] == '\'') {
+			char quote = rep_body[i];
+			if (out_idx < max_out) output[out_idx++] = rep_body[i++];
+			while (i < len && rep_body[i] != quote) {
+				if (rep_body[i] == '\\' && i + 1 < len) {
+					if (out_idx < max_out) output[out_idx++] = rep_body[i++];
+				}
+				if (out_idx < max_out) output[out_idx++] = rep_body[i++];
+			}
+			if (i < len && out_idx < max_out) output[out_idx++] = rep_body[i++];
+			continue;
+		}
+
 		if (isalpha((unsigned char)rep_body[i]) || rep_body[i] == '_') {
 			char tok[MAX_NAME_LEN] = { 0 };
 			int t_len = 0;
@@ -164,17 +179,17 @@ void replace_parameters(const char* rep_body, char params[MAX_PARAMS][MAX_NAME_L
 			if (matched_param_idx != -1) {
 				int arg_len = (int)strlen(args[matched_param_idx]);
 				for (int a = 0; a < arg_len; a++) {
-					if (out_idx < MAX_LINE_LEN * 2 - 1) output[out_idx++] = args[matched_param_idx][a];
+					if (out_idx < max_out) output[out_idx++] = args[matched_param_idx][a];
 				}
 			}
 			else {
 				for (int t = 0; t < t_len; t++) {
-					if (out_idx < MAX_LINE_LEN * 2 - 1) output[out_idx++] = tok[t];
+					if (out_idx < max_out) output[out_idx++] = tok[t];
 				}
 			}
 		}
 		else {
-			if (out_idx < MAX_LINE_LEN * 2 - 1) output[out_idx++] = rep_body[i];
+			if (out_idx < max_out) output[out_idx++] = rep_body[i];
 			i++;
 		}
 	}
