@@ -3,6 +3,7 @@
 #endif
 
 #include <stdio.h>
+#include <string.h>
 #include <io.h>
 #include "cc.h"
 
@@ -14,16 +15,45 @@ extern Token cur_tok;
 void optimize_and_emit(FILE* out_file, const char* raw_line);
 void flush_peephole(FILE* out_file);
 
-// Declare the external entry point from your cohesive preprocessor.c utility
+// External entry points from preprocessor.c
 extern int run_preprocessor(const char* input_filename, const char* output_filename);
+extern void add_include_dir(const char* dir);
 
 int main(int argc, char* argv[]) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 
-	// 1. Validate incoming operational parameters
-	if (argc < 2) {
-		fprintf(stderr, "Usage: cc_compiler <source_file.c> [output_file.asm]\n");
+	// 1. Parse CLI arguments: -I<dir>, -I <dir>, <source_file.c>, [output_file.asm]
+	const char* input_file = NULL;
+	const char* output_file = NULL;
+
+	for (int i = 1; i < argc; i++) {
+		if (strncmp(argv[i], "-I", 2) == 0) {
+			if (argv[i][2] != '\0') {
+				add_include_dir(argv[i] + 2);
+			}
+			else if (i + 1 < argc) {
+				add_include_dir(argv[++i]);
+			}
+			else {
+				fprintf(stderr, "Error: Missing directory path after -I option.\n");
+				return 1;
+			}
+		}
+		else if (!input_file) {
+			input_file = argv[i];
+		}
+		else if (!output_file) {
+			output_file = argv[i];
+		}
+		else {
+			fprintf(stderr, "Usage: cc_compiler [-I<include_dir>] <source_file.c> [output_file.asm]\n");
+			return 1;
+		}
+	}
+
+	if (!input_file) {
+		fprintf(stderr, "Usage: cc_compiler [-I<include_dir>] <source_file.c> [output_file.asm]\n");
 		return 1;
 	}
 
@@ -31,7 +61,7 @@ int main(int argc, char* argv[]) {
 	const char* staging_file = "cc_preprocessed_source.i";
 
 	// Execute preprocessor pass to resolve macros, conditional stacks, and header include tracks
-	if (!run_preprocessor(argv[1], staging_file)) {
+	if (!run_preprocessor(input_file, staging_file)) {
 		fprintf(stderr, "Fatal Error: Macro preprocessing phase failed.\n");
 		return 1;
 	}
@@ -45,10 +75,10 @@ int main(int argc, char* argv[]) {
 
 	// Determine where the final optimized assembly output goes (defaults to the console)
 	FILE* final_output = stdout;
-	if (argc >= 3) {
-		final_output = fopen(argv[2], "w");
+	if (output_file != NULL) {
+		final_output = fopen(output_file, "w");
 		if (!final_output) {
-			fprintf(stderr, "Error: Could not create output assembly file %s\n", argv[2]);
+			fprintf(stderr, "Error: Could not create output assembly file %s\n", output_file);
 			fclose(f);
 			remove(staging_file);
 			return 1;
@@ -68,7 +98,7 @@ int main(int argc, char* argv[]) {
 
 	// All internal compiler printfs hit this temporary layout automatically
 	printf(".model flat, c\n");
-	printf("option casemap:none\n"); //Preserves case sensitivity for link matches
+	printf("option casemap:none\n"); // Preserves case sensitivity for link matches
 	printf(".code\n\n");
 
 	is_codegen_phase = 0;
@@ -93,7 +123,7 @@ int main(int argc, char* argv[]) {
 
 	// Dynamic Externs replacement hook
 	void emit_external_declarations(void);
-	emit_external_declarations(); 
+	emit_external_declarations();
 	emit_global_variables();
 	void flush_global_data_segment(void);
 	flush_global_data_segment();

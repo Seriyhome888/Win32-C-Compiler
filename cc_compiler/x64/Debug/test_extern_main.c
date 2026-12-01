@@ -1,4 +1,4 @@
-#include "stdio.h"
+#include <stdio.h>
 
 extern int shared_counter;
 extern float shared_scale;

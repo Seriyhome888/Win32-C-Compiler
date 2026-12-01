@@ -12,6 +12,88 @@
 #define MAX_IF_DEPTH 32
 #define MAX_PARAMS 8
 
+#define MAX_INCLUDE_DIRS 32
+#define MAX_PATH_LEN 260
+
+static char include_dirs[MAX_INCLUDE_DIRS][MAX_PATH_LEN];
+static int include_dir_count = 0;
+
+void add_include_dir(const char* dir) {
+	if (!dir || include_dir_count >= MAX_INCLUDE_DIRS) return;
+	strncpy(include_dirs[include_dir_count], dir, MAX_PATH_LEN - 1);
+	include_dirs[include_dir_count][MAX_PATH_LEN - 1] = '\0';
+	size_t len = strlen(include_dirs[include_dir_count]);
+	while (len > 0 && (include_dirs[include_dir_count][len - 1] == '/' ||
+		include_dirs[include_dir_count][len - 1] == '\\')) {
+		include_dirs[include_dir_count][--len] = '\0';
+	}
+	include_dir_count++;
+}
+
+static void extract_parent_dir(const char* filepath, char* out_dir, size_t max_len) {
+	strncpy(out_dir, filepath, max_len - 1);
+	out_dir[max_len - 1] = '\0';
+	char* last_slash = strrchr(out_dir, '/');
+	char* last_bslash = strrchr(out_dir, '\\');
+	char* sep = (last_slash > last_bslash) ? last_slash : last_bslash;
+	if (sep) {
+		*sep = '\0';
+	}
+	else {
+		out_dir[0] = '\0';
+	}
+}
+
+static FILE* open_include_file(const char* header_name, int is_angle_bracket, const char* current_dir, char* resolved_path, size_t resolved_max) {
+	char candidate[MAX_PATH_LEN];
+	FILE* fp = NULL;
+
+	// 1. For #include "file.h", search the including file's directory first
+	if (!is_angle_bracket) {
+		if (current_dir && current_dir[0] != '\0') {
+			snprintf(candidate, sizeof(candidate), "%s/%s", current_dir, header_name);
+		}
+		else {
+			snprintf(candidate, sizeof(candidate), "%s", header_name);
+		}
+		fp = fopen(candidate, "r");
+		if (fp) {
+			strncpy(resolved_path, candidate, resolved_max - 1);
+			resolved_path[resolved_max - 1] = '\0';
+			return fp;
+		}
+	}
+
+	// 2. Search registered -I / system include directories
+	for (int i = 0; i < include_dir_count; i++) {
+		snprintf(candidate, sizeof(candidate), "%s/%s", include_dirs[i], header_name);
+		fp = fopen(candidate, "r");
+		if (fp) {
+			strncpy(resolved_path, candidate, resolved_max - 1);
+			resolved_path[resolved_max - 1] = '\0';
+			return fp;
+		}
+	}
+
+	// 3. Fallback: try default "include/" folder and current working directory
+	snprintf(candidate, sizeof(candidate), "include/%s", header_name);
+	fp = fopen(candidate, "r");
+	if (fp) {
+		strncpy(resolved_path, candidate, resolved_max - 1);
+		resolved_path[resolved_max - 1] = '\0';
+		return fp;
+	}
+
+	fp = fopen(header_name, "r");
+	if (fp) {
+		strncpy(resolved_path, header_name, resolved_max - 1);
+		resolved_path[resolved_max - 1] = '\0';
+		return fp;
+	}
+
+	return NULL;
+}
+
 typedef struct MacroNode {
 	char name[MAX_NAME_LEN];
 	char replacement[MAX_LINE_LEN];
@@ -647,7 +729,7 @@ static int evaluate_if_expression(const char* raw_expr) {
 // ------------------------------------------------------------------------
 // FILE STREAM DIRECTIVE & LINE PROCESSOR
 // ------------------------------------------------------------------------
-void process_file_stream(FILE* src, FILE* out) {
+void process_file_stream(FILE* src, FILE* out, const char* current_dir) {
 	char line_buffer[MAX_LINE_LEN];
 
 	while (read_logical_line(src, line_buffer, sizeof(line_buffer))) {
@@ -665,31 +747,56 @@ void process_file_stream(FILE* src, FILE* out) {
 			}
 			walk += chars_read;
 
-			// 1. #include
+			// 1. #include "..." and #include <...>
 			if (strcmp(directive, "include") == 0) {
 				if (!should_emit_code()) continue;
 
-				char* start_quote = strchr(walk, '"');
-				if (start_quote) {
-					start_quote++;
-					char* end_quote = strchr(start_quote, '"');
-					if (end_quote) {
-						char header_filename[MAX_NAME_LEN] = { 0 };
-						size_t name_len = (size_t)(end_quote - start_quote);
-						if (name_len < MAX_NAME_LEN) {
-							strncpy(header_filename, start_quote, name_len);
+				while (*walk && isspace((unsigned char)*walk)) walk++;
 
-							FILE* inc_file = fopen(header_filename, "r");
-							if (!inc_file) {
-								fprintf(stderr, "Preprocessor Error: Cannot open include header '%s'\n", header_filename);
-								exit(1);
-							}
-							process_file_stream(inc_file, out);
-							fclose(inc_file);
-							continue;
-						}
-					}
+				int is_angle = 0;
+				char end_delim = '\0';
+				if (*walk == '"') {
+					is_angle = 0;
+					end_delim = '"';
+					walk++;
 				}
+				else if (*walk == '<') {
+					is_angle = 1;
+					end_delim = '>';
+					walk++;
+				}
+				else {
+					fprintf(stderr, "Preprocessor Error: Invalid #include syntax.\n");
+					exit(1);
+				}
+
+				char* end_pos = strchr(walk, end_delim);
+				if (!end_pos) {
+					fprintf(stderr, "Preprocessor Error: Unterminated #include delimiter '%c'.\n", end_delim);
+					exit(1);
+				}
+
+				char header_filename[MAX_PATH_LEN] = { 0 };
+				size_t name_len = (size_t)(end_pos - walk);
+				if (name_len == 0 || name_len >= MAX_PATH_LEN) {
+					fprintf(stderr, "Preprocessor Error: Invalid header name in #include.\n");
+					exit(1);
+				}
+				strncpy(header_filename, walk, name_len);
+				header_filename[name_len] = '\0';
+
+				char resolved_path[MAX_PATH_LEN] = { 0 };
+				FILE* inc_file = open_include_file(header_filename, is_angle, current_dir, resolved_path, sizeof(resolved_path));
+				if (!inc_file) {
+					fprintf(stderr, "Preprocessor Error: Cannot open include header %c%s%c\n",
+						is_angle ? '<' : '"', header_filename, end_delim);
+					exit(1);
+				}
+
+				char next_dir[MAX_PATH_LEN] = { 0 };
+				extract_parent_dir(resolved_path, next_dir, sizeof(next_dir));
+				process_file_stream(inc_file, out, next_dir);
+				fclose(inc_file);
 				continue;
 			}
 
@@ -841,8 +948,11 @@ int run_preprocessor(const char* input_filename, const char* output_filename) {
 		return 0;
 	}
 
+	char root_dir[MAX_PATH_LEN] = { 0 };
+	extract_parent_dir(input_filename, root_dir, sizeof(root_dir));
+
 	if_stack_top = 0;
-	process_file_stream(src, out);
+	process_file_stream(src, out, root_dir);
 
 	if (if_stack_top > 0) {
 		fprintf(stderr, "Preprocessor Error: Unclosed conditional compilation block. Missing #endif.\n");

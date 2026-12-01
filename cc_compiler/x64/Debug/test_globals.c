@@ -1,4 +1,4 @@
-#include "stdio.h"
+#include <stdio.h>
 
 // 1. File-scope global variables (initialized & uninitialized)
 int g_counter = 10;
