@@ -37,7 +37,8 @@ static void parse_init_recursive(
 	int is_static_storage,
 	InitElem** elems, int* elem_cnt, int* elem_cap,
 	ASTNode* root_ident,
-	ASTNode*** stmt_tail
+	ASTNode*** stmt_tail,
+	int* max_end_offset
 ) {
 	// 1. Char array initialized by string literal: char buf[6] = "abc"; or char buf[] = "abc";
 	if (type.is_array && type.kind == TYPE_CHAR && type.base_type == NULL && cur_tok.type == TOKEN_STRING) {
@@ -61,6 +62,11 @@ static void parse_init_recursive(
 				**stmt_tail = asg; *stmt_tail = &(asg->next);
 			}
 		}
+
+		if (max_end_offset && (byte_offset + total_bytes) > *max_end_offset) {
+			*max_end_offset = byte_offset + total_bytes;
+		}
+
 		match(TOKEN_STRING);
 		return;
 	}
@@ -99,7 +105,7 @@ static void parse_init_recursive(
 				break;
 			}
 			parse_init_recursive(sub_type, byte_offset + i * stride, is_static_storage,
-				elems, elem_cnt, elem_cap, root_ident, stmt_tail);
+				elems, elem_cnt, elem_cap, root_ident, stmt_tail, max_end_offset);
 			i++;
 			if (cur_tok.type == TOKEN_COMMA) {
 				match(TOKEN_COMMA);
@@ -132,7 +138,7 @@ static void parse_init_recursive(
 		while (m) {
 			if (has_braces && cur_tok.type == TOKEN_RBRACE) break;
 			parse_init_recursive(m->type, byte_offset + m->offset, is_static_storage,
-				elems, elem_cnt, elem_cap, root_ident, stmt_tail);
+				elems, elem_cnt, elem_cap, root_ident, stmt_tail, max_end_offset);
 			if (type.kind == TYPE_UNION) break; // C89 initializes first union member only
 			m = m->next;
 			if (m && cur_tok.type == TOKEN_COMMA) {
@@ -226,6 +232,11 @@ static void parse_init_recursive(
 		ASTNode* asg = create_node(AST_ASSIGN);
 		asg->left = deref; asg->right = rhs; asg->type = type;
 		**stmt_tail = asg; *stmt_tail = &(asg->next);
+	}
+
+	int leaf_size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 : 4;
+	if (max_end_offset && (byte_offset + leaf_size) > *max_end_offset) {
+		*max_end_offset = byte_offset + leaf_size;
 	}
 
 	if (optional_brace) match(TOKEN_RBRACE);
@@ -1487,7 +1498,7 @@ ASTNode* parse_program(void) {
 
 				if (is_agg || cur_tok.type == TOKEN_LBRACE) {
 					ASTNode** dummy_tail = NULL;
-					parse_init_recursive(decl_type, 0, 1, &init_elems, &init_elem_cnt, &init_elem_cap, NULL, &dummy_tail);
+					parse_init_recursive(decl_type, 0, 1, &init_elems, &init_elem_cnt, &init_elem_cap, NULL, &dummy_tail, NULL);
 
 					// Deduce outer dimension if declared as T arr[] = ...
 					if (decl_type.is_array && decl_type.dimensions[0] == 0) {
@@ -1830,7 +1841,7 @@ ASTNode* parse_stmt(void) {
 				if (is_stat) {
 					if (is_agg || cur_tok.type == TOKEN_LBRACE) {
 						ASTNode** dummy_tail = NULL;
-						parse_init_recursive(vt, 0, 1, &init_elems, &init_elem_cnt, &init_elem_cap, NULL, &dummy_tail);
+						parse_init_recursive(vt, 0, 1, &init_elems, &init_elem_cnt, &init_elem_cap, NULL, &dummy_tail, NULL);
 						if (vt.is_array && vt.dimensions[0] == 0) {
 							DataType sub = vt;
 							if (sub.dim_count > 1) {
@@ -1935,9 +1946,10 @@ ASTNode* parse_stmt(void) {
 					sym->next = sym_table;
 					sym_table = sym;
 
-					parse_init_recursive(vt, 0, 0, NULL, NULL, NULL, root_id, &sub_tail);
+					int local_max_end = 0;
+					parse_init_recursive(vt, 0, 0, NULL, NULL, NULL, root_id, &sub_tail, &local_max_end);
 
-					// Deduce unsized outer dimension from generated AST assignments
+					// Deduce unsized outer dimension from exact initialized byte span
 					if (vt.is_array && vt.dimensions[0] == 0) {
 						DataType sub = vt;
 						if (sub.dim_count > 1) {
@@ -1949,10 +1961,7 @@ ASTNode* parse_stmt(void) {
 							sub.dim_count = 0;
 						}
 						int sub_sz = get_type_size(sub);
-						int elem_cnt = 0;
-						for (ASTNode* s = sub_block->body; s; s = s->next) elem_cnt++;
-						int total_bytes = elem_cnt * ((vt.kind == TYPE_CHAR && vt.dim_count == 1) ? 1 : 4);
-						vt.dimensions[0] = (total_bytes + sub_sz - 1) / sub_sz;
+						vt.dimensions[0] = (local_max_end + sub_sz - 1) / sub_sz;
 						sym->type = vt;
 						root_id->type = vt;
 					}

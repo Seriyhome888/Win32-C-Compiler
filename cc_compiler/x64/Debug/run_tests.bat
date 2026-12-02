@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 :: --- CONFIGURATION (Adjust paths/filenames to match your folder) ---
 set CC=cc_compiler.exe
 set TEST_DIR=.
-set INC_DIR=C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC\14.52.37025\include
+set INC_DIR=.\include
 set MASM_BIN=C:\masm32\bin
 set MASM_LIB=C:\masm32\lib
 
@@ -83,6 +83,8 @@ if not exist "%SRC%" (
     set /a FAIL+=1
     goto :eof
 )
+
+del /q "%BASE%.asm" "%BASE%.obj" 2>nul
 
 "%CC%" -I"%INC_DIR%" "%SRC%" "%BASE%.asm"
 if errorlevel 1 (

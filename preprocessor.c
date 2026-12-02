@@ -755,6 +755,7 @@ static int evaluate_if_expression(const char* raw_expr) {
 
 	char expanded[MAX_LINE_LEN * 2] = { 0 };
 	expand_line(def_resolved, expanded);
+	strip_comments_in_expr(expanded);
 
 	ExprParser ep = { expanded };
 	long result = parse_if_ternary(&ep);

@@ -577,10 +577,12 @@ static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
 
 static int emit_dot_base_address(ASTNode* member_node, int* out_total_offset, DataType* out_type) {
 	ASTNode* root = member_node;
-	while (root && root->kind == AST_MEMBER_ACCESS) root = root->left;
+	while (root && root->kind == AST_MEMBER_ACCESS && root->op == TOKEN_PERIOD) {
+		root = root->left;
+	}
 
-	if (root && root->kind == AST_ARRAY_ACCESS) {
-		// Compute address of array element (e.g., pkts[i]) + member offset
+	if (root && (root->kind == AST_ARRAY_ACCESS ||
+		(root->kind == AST_MEMBER_ACCESS && root->op == TOKEN_ARROW))) {
 		ASTNode* addr_node = create_node(AST_UNOP);
 		addr_node->op = TOKEN_AMP;
 		addr_node->left = root;
@@ -588,7 +590,32 @@ static int emit_dot_base_address(ASTNode* member_node, int* out_total_offset, Da
 		int r_base = ensure_register_loaded(addr_node->int_val);
 		free(addr_node);
 
-		resolve_member_offset(member_node, out_total_offset, out_type);
+		// Compute inner dot-member offsets starting right above 'root'
+		int inner_offset = 0;
+		DataType cur_type = root->type;
+		ASTNode* chain[32];
+		int depth = 0;
+		for (ASTNode* cur = member_node; cur != root && depth < 32; cur = cur->left) {
+			chain[depth++] = cur;
+		}
+		for (int i = depth - 1; i >= 0; i--) {
+			struct StructEnv* env = lookup_struct(cur_type.struct_name);
+			if (!env) {
+				fprintf(stderr, "Semantic Error: Structure '%s' undefined.\n", cur_type.struct_name);
+				exit(1);
+			}
+			Member* m = env->members;
+			while (m && strcmp(m->name, chain[i]->name) != 0) m = m->next;
+			if (!m) {
+				fprintf(stderr, "Semantic Error: Member '%s' not found.\n", chain[i]->name);
+				exit(1);
+			}
+			inner_offset += m->offset;
+			cur_type = m->type;
+		}
+
+		*out_total_offset = inner_offset;
+		*out_type = cur_type;
 		return r_base;
 	}
 	return -1; // Standard variable/global struct handled directly via ebp/label
