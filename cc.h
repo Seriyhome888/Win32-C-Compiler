@@ -29,7 +29,8 @@ typedef enum {
 	TOKEN_LOGOR,  // || 
 	TOKEN_NOT, TOKEN_ELLIPSIS, TOKEN_TYPEDEF, TOKEN_SIZEOF, TOKEN_STATIC, TOKEN_EXTERN, TOKEN_AUTO, TOKEN_REGISTER,
 	TOKEN_INC, TOKEN_DEC,
-	TOKEN_ENUM
+	TOKEN_ENUM, TOKEN_SHORT, TOKEN_LONG, TOKEN_SIGNED, TOKEN_UNSIGNED,
+	TOKEN_INT, TOKEN_FLOAT, TOKEN_DOUBLE
 } TokenType;
 
 typedef struct {
@@ -40,11 +41,13 @@ typedef struct {
 } Token;
 
 typedef enum {
-	TYPE_INT, TYPE_FLOAT, TYPE_POINTER, TYPE_STRUCT, TYPE_UNION, TYPE_CHAR, TYPE_FUNC
+	TYPE_INT, TYPE_SHORT, TYPE_FLOAT, TYPE_DOUBLE,
+	TYPE_POINTER, TYPE_STRUCT, TYPE_UNION, TYPE_CHAR, TYPE_FUNC
 } DataTypeKind;
 
 typedef struct DataType {
 	DataTypeKind kind;
+	int is_unsigned;             // 1 = unsigned, 0 = signed
 	struct DataType* base_type;  // For TYPE_POINTER: pointee type; for TYPE_FUNC: return type
 	char struct_name[64];
 	int is_array;
@@ -82,7 +85,7 @@ typedef struct ASTNode {
 
 typedef struct {
 	int offset;         // Byte offset from variable base
-	int size;           // 1 (char), 4 (int/float/ptr)
+	int size;           // 1 (char), 2 (short), 4 (int/float/ptr), 8 (double)
 	int is_float;       // 1 if float bit-pattern
 	int int_val;        // Integer/char value or float IEEE-754 bits
 	double float_val;   // Float value for REAL4 emission

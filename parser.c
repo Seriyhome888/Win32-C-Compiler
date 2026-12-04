@@ -17,6 +17,7 @@ static int anon_tag_counter = 0;
 void match(TokenType type);
 ASTNode* parse_expr(void);
 static ASTNode* ensure_float_node(ASTNode* node);
+static ASTNode* ensure_double_node(ASTNode* node);
 static int parse_array_bound(void);
 
 static void append_init_elem(InitElem** list, int* count, int* cap, InitElem elem) {
@@ -169,19 +170,21 @@ static void parse_init_recursive(
 		if (cur_tok.type == TOKEN_MINUS) { sign = -1; match(TOKEN_MINUS); }
 		InitElem e = { 0 };
 		e.offset = byte_offset;
-		e.size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 : 4;
+		e.size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 :
+			(type.kind == TYPE_SHORT && type.base_type == NULL) ? 2 :
+			(type.kind == TYPE_DOUBLE && type.base_type == NULL) ? 8 : 4;
+		e.is_float = ((type.kind == TYPE_FLOAT || type.kind == TYPE_DOUBLE) && type.base_type == NULL);
 
 		if (cur_tok.type == TOKEN_INT_LIT) {
 			e.int_val = sign * cur_tok.int_val;
 			e.float_val = (double)e.int_val;
-			e.is_float = (type.kind == TYPE_FLOAT && type.base_type == NULL);
 			match(TOKEN_INT_LIT);
 		}
-		else if (cur_tok.type == TOKEN_FLOAT_LIT) {
+		else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
+			TokenType lit_tok = cur_tok.type;
 			e.float_val = sign * cur_tok.float_val;
 			e.int_val = (int)e.float_val;
-			e.is_float = (type.kind == TYPE_FLOAT && type.base_type == NULL);
-			match(TOKEN_FLOAT_LIT);
+			match(lit_tok);
 		}
 		else if (cur_tok.type == TOKEN_IDENT) {
 			Symbol* sym = lookup_symbol(cur_tok.lexeme);
@@ -204,7 +207,8 @@ static void parse_init_recursive(
 	else {
 		// Local stack variable: assign *(type*)((char*)&root_ident + byte_offset) = expr
 		ASTNode* rhs = parse_expr();
-		if (type.kind == TYPE_FLOAT && type.base_type == NULL) rhs = ensure_float_node(rhs);
+		if (type.kind == TYPE_DOUBLE && type.base_type == NULL) rhs = ensure_double_node(rhs);
+		else if (type.kind == TYPE_FLOAT && type.base_type == NULL) rhs = ensure_float_node(rhs);
 
 		ASTNode* addr = create_node(AST_UNOP);
 		addr->op = TOKEN_AMP; addr->left = root_ident;
@@ -234,7 +238,9 @@ static void parse_init_recursive(
 		**stmt_tail = asg; *stmt_tail = &(asg->next);
 	}
 
-	int leaf_size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 : 4;
+	int leaf_size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 :
+		(type.kind == TYPE_SHORT && type.base_type == NULL) ? 2 :
+		(type.kind == TYPE_DOUBLE && type.base_type == NULL) ? 8 : 4;
 	if (max_end_offset && (byte_offset + leaf_size) > *max_end_offset) {
 		*max_end_offset = byte_offset + leaf_size;
 	}
@@ -391,12 +397,13 @@ static DataType parse_enum_specifier(void) {
 }
 
 static int is_type_name(Token tok) {
-	if (tok.type == TOKEN_CHAR) return 1;
-	if (tok.type == TOKEN_STRUCT || tok.type == TOKEN_UNION || tok.type == TOKEN_ENUM) return 1;
+	if (tok.type == TOKEN_CHAR || tok.type == TOKEN_SHORT || tok.type == TOKEN_INT ||
+		tok.type == TOKEN_LONG || tok.type == TOKEN_SIGNED || tok.type == TOKEN_UNSIGNED ||
+		tok.type == TOKEN_FLOAT || tok.type == TOKEN_DOUBLE ||
+		tok.type == TOKEN_STRUCT || tok.type == TOKEN_UNION || tok.type == TOKEN_ENUM) {
+		return 1;
+	}
 	if (tok.type == TOKEN_IDENT) {
-		if (strcmp(tok.lexeme, "int") == 0 || strcmp(tok.lexeme, "float") == 0) {
-			return 1;
-		}
 		Symbol* sym = lookup_symbol(tok.lexeme);
 		if (sym && sym->is_typedef) {
 			return 1;
@@ -413,7 +420,7 @@ static DataType parse_base_type(void) {
 		match(TOKEN_ENUM);
 		return parse_enum_specifier();
 	}
-	else if (cur_tok.type == TOKEN_STRUCT || cur_tok.type == TOKEN_UNION) {
+	if (cur_tok.type == TOKEN_STRUCT || cur_tok.type == TOKEN_UNION) {
 		int is_u = (cur_tok.type == TOKEN_UNION);
 		match(cur_tok.type);
 
@@ -423,11 +430,9 @@ static DataType parse_base_type(void) {
 			match(TOKEN_IDENT);
 		}
 		else {
-			// Anonymous struct/union: e.g., typedef struct { ... } Token;
 			snprintf(tag_name, sizeof(tag_name), "__anon_tag_%d", anon_tag_counter++);
 		}
 
-		// Inline body definition: e.g., typedef struct ASTNode { ... } ASTNode;
 		if (cur_tok.type == TOKEN_LBRACE) {
 			ASTNode* decl_ast = parse_struct_or_union_with_tag(is_u, tag_name);
 			free(decl_ast);
@@ -435,32 +440,57 @@ static DataType parse_base_type(void) {
 
 		strcpy(vt.struct_name, tag_name);
 		vt.kind = is_u ? TYPE_UNION : TYPE_STRUCT;
+		return vt;
 	}
-	else if (cur_tok.type == TOKEN_CHAR) {
-		vt.kind = TYPE_CHAR;
-		match(TOKEN_CHAR);
-	}
-	else if (cur_tok.type == TOKEN_IDENT) {
-		if (strcmp(cur_tok.lexeme, "int") == 0) {
-			vt.kind = TYPE_INT;
+
+	// Check for typedef alias
+	if (cur_tok.type == TOKEN_IDENT) {
+		Symbol* sym = lookup_symbol(cur_tok.lexeme);
+		if (sym && sym->is_typedef) {
+			vt = sym->type;
 			match(TOKEN_IDENT);
+			return vt;
 		}
-		else if (strcmp(cur_tok.lexeme, "float") == 0) {
-			vt.kind = TYPE_FLOAT;
-			match(TOKEN_IDENT);
-		}
-		else {
-			Symbol* sym = lookup_symbol(cur_tok.lexeme);
-			if (sym && sym->is_typedef) {
-				vt = sym->type;
-				match(TOKEN_IDENT);
-			}
-			else {
-				fprintf(stderr, "Semantic Error: Unknown type identifier '%s'\n", cur_tok.lexeme);
-				exit(1);
-			}
-		}
+		fprintf(stderr, "Semantic Error: Unknown type identifier '%s'\n", cur_tok.lexeme);
+		exit(1);
 	}
+
+	// Multi-keyword C89 arithmetic type specifier loop
+	int has_signed = 0, has_unsigned = 0;
+	int has_short = 0, has_long = 0;
+	int has_char = 0, has_int = 0, has_float = 0, has_double = 0;
+	int count = 0;
+
+	while (cur_tok.type == TOKEN_SIGNED || cur_tok.type == TOKEN_UNSIGNED ||
+		cur_tok.type == TOKEN_SHORT || cur_tok.type == TOKEN_LONG ||
+		cur_tok.type == TOKEN_CHAR || cur_tok.type == TOKEN_INT ||
+		cur_tok.type == TOKEN_FLOAT || cur_tok.type == TOKEN_DOUBLE) {
+		switch (cur_tok.type) {
+		case TOKEN_SIGNED:   has_signed++; break;
+		case TOKEN_UNSIGNED: has_unsigned++; break;
+		case TOKEN_SHORT:    has_short++; break;
+		case TOKEN_LONG:     has_long++; break;
+		case TOKEN_CHAR:     has_char++; break;
+		case TOKEN_INT:      has_int++; break;
+		case TOKEN_FLOAT:    has_float++; break;
+		case TOKEN_DOUBLE:   has_double++; break;
+		default: break;
+		}
+		count++;
+		match(cur_tok.type);
+	}
+
+	if (count == 0 || (has_signed && has_unsigned) || (has_short && has_long)) {
+		fprintf(stderr, "Semantic Error: Invalid combination of type specifiers.\n");
+		exit(1);
+	}
+
+	vt.is_unsigned = (has_unsigned > 0);
+	if (has_double)      vt.kind = TYPE_DOUBLE; // covers 'double' and 'long double'
+	else if (has_float)  vt.kind = TYPE_FLOAT;
+	else if (has_char)   vt.kind = TYPE_CHAR;
+	else if (has_short)  vt.kind = TYPE_SHORT;
+	else                 vt.kind = TYPE_INT;    // covers 'int', 'long', 'signed', 'unsigned'
 	return vt;
 }
 
@@ -611,16 +641,50 @@ static DataType parse_abstract_declarator(DataType base_type) {
 
 static ASTNode* ensure_float_node(ASTNode* node) {
 	if (!node) return NULL;
-	if (node->type.kind == TYPE_INT || node->type.kind == TYPE_CHAR) {
-		// Create an explicit implicit-promotion type node
+	if (node->type.kind == TYPE_INT || node->type.kind == TYPE_SHORT || node->type.kind == TYPE_CHAR) {
 		ASTNode* cast_node = create_node(AST_UNOP);
-		cast_node->op = TOKEN_FLOAT_LIT; // Reuse internal token representation as a marker
+		cast_node->op = TOKEN_FLOAT_LIT;
 		cast_node->left = node;
 		memset(&(cast_node->type), 0, sizeof(DataType));
 		cast_node->type.kind = TYPE_FLOAT;
 		return cast_node;
 	}
 	return node;
+}
+
+static ASTNode* ensure_double_node(ASTNode* node) {
+	if (!node) return NULL;
+	if (node->type.kind == TYPE_INT || node->type.kind == TYPE_SHORT ||
+		node->type.kind == TYPE_CHAR || node->type.kind == TYPE_FLOAT) {
+		ASTNode* cast_node = create_node(AST_UNOP);
+		cast_node->op = TOKEN_DOUBLE;
+		cast_node->left = node;
+		memset(&(cast_node->type), 0, sizeof(DataType));
+		cast_node->type.kind = TYPE_DOUBLE;
+		return cast_node;
+	}
+	return node;
+}
+
+// Helper for C89 usual arithmetic conversions on binary operators
+static DataType promote_binary_types(ASTNode** left, ASTNode** right) {
+	DataType res = { 0 };
+	if ((*left)->type.kind == TYPE_DOUBLE || (*right)->type.kind == TYPE_DOUBLE) {
+		*left = ensure_double_node(*left);
+		*right = ensure_double_node(*right);
+		res.kind = TYPE_DOUBLE;
+		return res;
+	}
+	if ((*left)->type.kind == TYPE_FLOAT || (*right)->type.kind == TYPE_FLOAT) {
+		*left = ensure_float_node(*left);
+		*right = ensure_float_node(*right);
+		res.kind = TYPE_FLOAT;
+		return res;
+	}
+	// Integral promotion: char/short promote to int; if either operand is unsigned, result is unsigned
+	res.kind = TYPE_INT;
+	res.is_unsigned = ((*left)->type.is_unsigned || (*right)->type.is_unsigned);
+	return res;
 }
 
 void enter_scope(void) {
@@ -722,6 +786,10 @@ ASTNode* parse_primary(void) {
 		memcpy(n->name, cur_tok.lexeme, cur_tok.int_val + 1);
 		n->int_val = cur_tok.int_val;
 		match(TOKEN_STRING); return n;
+	}
+	if (cur_tok.type == TOKEN_DOUBLE) {
+		n = create_node(AST_LITERAL); n->type.kind = TYPE_DOUBLE;
+		n->float_val = cur_tok.float_val; match(TOKEN_DOUBLE); return n;
 	}
 
 	if (cur_tok.type == TOKEN_IDENT) {
@@ -996,16 +1064,7 @@ ASTNode* parse_mul(void) {
 		parent->left = n;
 		match(cur_tok.type);
 		parent->right = parse_unary();
-
-		// FIXED: Force underlying operand sub-trees to promote up explicitly
-		if (parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
-			parent->left = ensure_float_node(parent->left);
-			parent->right = ensure_float_node(parent->right);
-			parent->type.kind = TYPE_FLOAT;
-		}
-		else {
-			parent->type.kind = TYPE_INT;
-		}
+		parent->type = promote_binary_types(&parent->left, &parent->right);
 		n = parent;
 	}
 	return n;
@@ -1023,10 +1082,9 @@ ASTNode* parse_add(void) {
 		int left_is_ptr = (parent->left->type.kind == TYPE_POINTER || parent->left->type.base_type != NULL || parent->left->type.is_array);
 		int right_is_ptr = (parent->right->type.kind == TYPE_POINTER || parent->right->type.base_type != NULL || parent->right->type.is_array);
 
-		if (parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
-			parent->left = ensure_float_node(parent->left);
-			parent->right = ensure_float_node(parent->right);
-			parent->type.kind = TYPE_FLOAT;
+		if (parent->left->type.kind == TYPE_DOUBLE || parent->right->type.kind == TYPE_DOUBLE ||
+			parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
+			parent->type = promote_binary_types(&parent->left, &parent->right);
 		}
 		else if (left_is_ptr && !right_is_ptr) {
 			parent->type = parent->left->type;
@@ -1036,7 +1094,9 @@ ASTNode* parse_add(void) {
 		}
 		else {
 			parent->type.kind = TYPE_INT;
+			parent->type.is_unsigned = (parent->left->type.is_unsigned || parent->right->type.is_unsigned);
 		}
+
 		n = parent;
 	}
 	return n;
@@ -1051,6 +1111,7 @@ ASTNode* parse_shift(void) {
 		match(cur_tok.type);
 		parent->right = parse_add();
 		parent->type.kind = TYPE_INT;
+		parent->type.is_unsigned = parent->left->type.is_unsigned;
 		n = parent;
 	}
 	return n;
@@ -1067,9 +1128,9 @@ ASTNode* parse_relational(void) {
 		match(cur_tok.type);
 		parent->right = parse_shift();
 
-		if (parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
-			parent->left = ensure_float_node(parent->left);
-			parent->right = ensure_float_node(parent->right);
+		if (parent->left->type.kind == TYPE_DOUBLE || parent->right->type.kind == TYPE_DOUBLE ||
+			parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
+			promote_binary_types(&parent->left, &parent->right);
 		}
 		parent->type.kind = TYPE_INT;
 		n = parent;
@@ -1157,13 +1218,11 @@ ASTNode* parse_ternary(void) {
 		match(TOKEN_COLON);
 		n->right = parse_ternary();   // Right-associative: a ? b : c ? d : e
 
-		if (n->left->type.kind == TYPE_FLOAT || n->right->type.kind == TYPE_FLOAT) {
-			n->left = ensure_float_node(n->left);
-			n->right = ensure_float_node(n->right);
-			n->type.kind = TYPE_FLOAT;
+		if (n->left->type.kind == TYPE_POINTER || n->left->type.base_type != NULL || n->left->type.is_array) {
+			n->type = n->left->type;
 		}
 		else {
-			n->type = n->left->type;
+			n->type = promote_binary_types(&n->left, &n->right);
 		}
 		return n;
 	}
@@ -1221,10 +1280,9 @@ ASTNode* parse_expr(void) {
 			math_node->left = clone_ast(n);
 			math_node->right = right_expr;
 
-			if (math_node->left->type.kind == TYPE_FLOAT || math_node->right->type.kind == TYPE_FLOAT) {
-				math_node->left = ensure_float_node(math_node->left);
-				math_node->right = ensure_float_node(math_node->right);
-				math_node->type.kind = TYPE_FLOAT;
+			if (math_node->left->type.kind == TYPE_DOUBLE || math_node->right->type.kind == TYPE_DOUBLE ||
+				math_node->left->type.kind == TYPE_FLOAT || math_node->right->type.kind == TYPE_FLOAT) {
+				math_node->type = promote_binary_types(&math_node->left, &math_node->right);
 			}
 			else if (math_node->left->type.kind == TYPE_POINTER || math_node->left->type.base_type != NULL) {
 				math_node->type = math_node->left->type;
@@ -1234,6 +1292,7 @@ ASTNode* parse_expr(void) {
 			}
 			else {
 				math_node->type.kind = TYPE_INT;
+				math_node->type.is_unsigned = (math_node->left->type.is_unsigned || math_node->right->type.is_unsigned);
 			}
 
 			assignment_node->right = math_node;
@@ -1248,11 +1307,13 @@ ASTNode* parse_expr(void) {
 static int get_type_alignment(DataType type) {
 	if (type.kind == TYPE_POINTER || type.base_type != NULL) return 4;
 	if (type.kind == TYPE_CHAR) return 1;
+	if (type.kind == TYPE_SHORT) return 2;
+	if (type.kind == TYPE_DOUBLE) return 8;
 	if (type.kind == TYPE_STRUCT || type.kind == TYPE_UNION) {
 		struct StructEnv* env = lookup_struct(type.struct_name);
 		return (env && env->alignment > 0) ? env->alignment : 4;
 	}
-	return 4; // int, float
+	return 4;
 }
 
 ASTNode* parse_struct_or_union_with_tag(int is_union, const char* name) {
@@ -1531,10 +1592,11 @@ ASTNode* parse_program(void) {
 						init_float = (double)init_int;
 						match(TOKEN_INT_LIT);
 					}
-					else if (cur_tok.type == TOKEN_FLOAT_LIT) {
+					else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
+						TokenType lit_tok = cur_tok.type;
 						init_float = sign * cur_tok.float_val;
 						init_int = (int)init_float;
-						match(TOKEN_FLOAT_LIT);
+						match(lit_tok);
 					}
 					else {
 						fprintf(stderr, "Semantic Error: Global variable '%s' requires a constant initializer.\n", name);
@@ -1637,7 +1699,7 @@ ASTNode* parse_program(void) {
 		sym->offset = arg_off;
 		sym->scope_level = current_scope_level;
 		sym->is_register = param_is_register;
-		arg_off += 4;
+		arg_off += (pt.kind == TYPE_DOUBLE && pt.base_type == NULL && !pt.is_array) ? 8 : 4;
 
 		sym->next = sym_table;
 		sym_table = sym;
@@ -1869,10 +1931,11 @@ ASTNode* parse_stmt(void) {
 							init_float = (double)init_int;
 							match(TOKEN_INT_LIT);
 						}
-						else if (cur_tok.type == TOKEN_FLOAT_LIT) {
+						else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
+							TokenType lit_tok = cur_tok.type;
 							init_float = sign * cur_tok.float_val;
 							init_int = (int)init_float;
-							match(TOKEN_FLOAT_LIT);
+							match(lit_tok);
 						}
 						else {
 							fprintf(stderr, "Semantic Error: Static initializer must be constant.\n");
@@ -1966,6 +2029,8 @@ ASTNode* parse_stmt(void) {
 						root_id->type = vt;
 					}
 
+					int align = get_type_alignment(vt);
+					local_offset = (local_offset + align - 1) & ~(align - 1);
 					int total_bytes = get_type_size(vt);
 					local_offset += total_bytes;
 					if (local_offset > max_function_stack_bytes) {
@@ -1989,6 +2054,8 @@ ASTNode* parse_stmt(void) {
 						fprintf(stderr, "Semantic Error: Local array '%s' has incomplete size.\n", name);
 						exit(1);
 					}
+					int align = get_type_alignment(vt);
+					local_offset = (local_offset + align - 1) & ~(align - 1);
 					int total_bytes = get_type_size(vt);
 					local_offset += total_bytes;
 					if (local_offset > max_function_stack_bytes) {
@@ -2173,13 +2240,18 @@ int get_type_size(DataType type) {
 			for (int i = 0; i < type.dim_count; i++) total_elements *= type.dimensions[i];
 			return 4 * total_elements;
 		}
-
 		return 4;
 	}
 
 	int base_size = 4; // Default baseline size for int/float
 	if (type.kind == TYPE_CHAR) {
 		base_size = 1;
+	}
+	else if (type.kind == TYPE_SHORT) {
+		base_size = 2;
+	}
+	else if (type.kind == TYPE_DOUBLE) {
+		base_size = 8;
 	}
 	else if (type.kind == TYPE_STRUCT) {
 		struct StructEnv* env = lookup_struct(type.struct_name);

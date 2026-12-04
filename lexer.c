@@ -166,6 +166,13 @@ Token next_token(void) {
 		else if (strcmp(tok.lexeme, "auto") == 0) tok.type = TOKEN_AUTO;
 		else if (strcmp(tok.lexeme, "register") == 0) tok.type = TOKEN_REGISTER;
 		else if (strcmp(tok.lexeme, "enum") == 0) tok.type = TOKEN_ENUM;
+		else if (strcmp(tok.lexeme, "int") == 0) tok.type = TOKEN_INT;
+		else if (strcmp(tok.lexeme, "short") == 0) tok.type = TOKEN_SHORT;
+		else if (strcmp(tok.lexeme, "long") == 0) tok.type = TOKEN_LONG;
+		else if (strcmp(tok.lexeme, "signed") == 0) tok.type = TOKEN_SIGNED;
+		else if (strcmp(tok.lexeme, "unsigned") == 0) tok.type = TOKEN_UNSIGNED;
+		else if (strcmp(tok.lexeme, "float") == 0) tok.type = TOKEN_FLOAT;
+		else if (strcmp(tok.lexeme, "double") == 0) tok.type = TOKEN_DOUBLE;
 		else tok.type = TOKEN_IDENT;
 		return tok;
 	}
@@ -258,15 +265,15 @@ Token next_token(void) {
 		if (is_float) {
 			tok.lexeme[i] = '\0';
 			tok.float_val = atof(tok.lexeme);
+			tok.type = TOKEN_DOUBLE; // C89 default for unsuffixed float literals is double
 
-			// Consume optional C89 floating suffix: f, F, l, L
+			// Consume optional C89 floating suffix: f, F (32-bit float), l, L (long double -> double)
 			if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L') {
+				if (ch == 'f' || ch == 'F') tok.type = TOKEN_FLOAT_LIT;
 				if (i < 500) tok.lexeme[i++] = (char)ch;
 				tok.lexeme[i] = '\0';
 				ch = fgetc(src_file);
 			}
-
-			tok.type = TOKEN_FLOAT_LIT;
 			return tok;
 		}
 

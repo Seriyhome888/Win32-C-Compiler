@@ -1524,6 +1524,129 @@ int test_spill_and_chain_fixes() {
 	return 0;
 }
 
+struct MixedNumbers {
+	signed char sc;
+	unsigned char uc;
+	short s;
+	unsigned short us;
+	long l;
+	unsigned long ul;
+	double d;
+};
+
+double g_dbl = 12.75;
+unsigned short g_ushort = 60000;
+short g_short_arr[3] = { -10, 20, -30 };
+double g_dbl_arr[2] = { 1.5, 2.25 };
+
+double compute_double_mix(double a, int scale, float offset) {
+	return (a * scale) + offset;
+}
+
+int test_c89_numeric_types() {
+	printf("--- STARTING SHORT, LONG, SIGNED, UNSIGNED & DOUBLE VERIFICATION ---\n");
+
+	// 1. Sizes & struct alignment (char(1) + uchar(1) + short(2) + ushort(2) + pad(2) + long(4) + ulong(4) + double(8) = 24)
+	if (sizeof(short) != 2 || sizeof(unsigned short) != 2 ||
+		sizeof(long) != 4 || sizeof(unsigned long) != 4 ||
+		sizeof(double) != 8 || sizeof(struct MixedNumbers) != 24) {
+		printf("Test C89 Types (sizeof) FAILED: short=%d, long=%d, double=%d, struct=%d\n",
+			sizeof(short), sizeof(long), sizeof(double), sizeof(struct MixedNumbers));
+		return 0;
+	}
+
+	// 2. Signed vs. Unsigned char & short sign/zero extension
+	signed char sc = -5;
+	unsigned char uc = 250;
+	short s1 = -1200;
+	short s2 = 300;
+	unsigned short us = 50000;
+
+	if ((sc + 10) != 5 || (uc + 10) != 260 || (s1 + s2) != -900 || (us + 10000) != 60000 || g_ushort != 60000) {
+		printf("Test C89 Types (short/char extension) FAILED: sc=%d, uc=%d, s1+s2=%d, us=%d\n",
+			sc, uc, s1 + s2, us);
+		return 0;
+	}
+
+	// 3. Short ++/-- without clobbering adjacent variables
+	short adj_a = 100;
+	short adj_b = 200;
+	short post_s = adj_a++; // post_s = 100, adj_a = 101
+	short pre_s = --adj_b;  // adj_b = 199, pre_s = 199
+	if (adj_a != 101 || adj_b != 199 || post_s != 100 || pre_s != 199) {
+		printf("Test C89 Types (short ++/--) FAILED\n");
+		return 0;
+	}
+
+	// 4. Unsigned vs. Signed division, modulo, comparisons, and right-shift
+	unsigned int u_big = 0xFFFFFFF0; // 4294967280U (negative if interpreted as signed!)
+	int s_neg = -16;
+
+	unsigned int u_div = u_big / 16;          // Unsigned div: 0x0FFFFFFF (268435455)
+	unsigned int u_shr = u_big >> 4;          // Logical shr:  0x0FFFFFFF (268435455)
+	int s_shr = s_neg >> 2;                   // Arithmetic sar: -4
+	int u_cmp = (u_big > 100);                // Unsigned seta: 1 (signed setg would give 0!)
+	int s_cmp = (s_neg < 100);                // Signed setl: 1
+
+	if (u_div != 0x0FFFFFFF || u_shr != 0x0FFFFFFF || s_shr != -4 || u_cmp != 1 || s_cmp != 1) {
+		printf("Test C89 Types (unsigned div/shr/cmp) FAILED: u_div=%u, u_shr=%u, s_shr=%d, u_cmp=%d\n",
+			u_div, u_shr, s_shr, u_cmp);
+		return 0;
+	}
+
+	// 5. Long & multi-keyword specifier permutations
+	unsigned long int uli = 100000UL;
+	long signed int lsi = -50000L;
+	short int si = -42;
+	if ((uli + lsi) != 50000 || si != -42) {
+		printf("Test C89 Types (long / multi-keyword) FAILED\n");
+		return 0;
+	}
+
+	// 6. 64-bit Double arithmetic, negation, casts, compound assign, ++/--, and calls
+	double d1 = 10.5;
+	double d2 = -2.25;
+	double d_sum = d1 + d2;          // 8.25
+	double d_mul = d1 * 2;           // 21.0 (int -> double promotion)
+	double d_div = d_mul / 4.0;      // 5.25
+	double d_neg = -d2;              // 2.25
+	d_div += 1.75;                   // 7.0
+	double d_post = d_div++;         // d_post = 7.0, d_div = 8.0
+	double d_pre = --d_div;          // d_div = 7.0, d_pre = 7.0
+
+	float f_from_d = (float)d1;      // 10.5f
+	int i_from_d = (int)(-9.85);     // -9
+	double d_call = compute_double_mix(3.5, 4, 1.25f); // (3.5 * 4) + 1.25 = 15.25
+
+	if (d_sum != 8.25 || d_mul != 21.0 || d_neg != 2.25 ||
+		d_post != 7.0 || d_pre != 7.0 || d_div != 7.0 ||
+		f_from_d != 10.5f || i_from_d != -9 || d_call != 15.25 || g_dbl != 12.75) {
+		printf("Test C89 Types (double math/cast/call) FAILED: d_sum=%f, d_call=%f, i_from_d=%d\n",
+			d_sum, d_call, i_from_d);
+		return 0;
+	}
+
+	// 7. Arrays & Structs containing short and double
+	struct MixedNumbers mn;
+	mn.sc = -10;
+	mn.uc = 250;
+	mn.s = -320;
+	mn.us = 65000;
+	mn.l = -100000;
+	mn.ul = 3000000000UL;
+	mn.d = 99.125;
+
+	double arr_total = g_dbl_arr[0] + g_dbl_arr[1] + g_short_arr[0] + g_short_arr[1] + g_short_arr[2]; // 3.75 - 20 = -16.25
+	if (mn.sc != -10 || mn.uc != 250 || mn.s != -320 || mn.us != 65000 ||
+		mn.l != -100000 || mn.d != 99.125 || arr_total != -16.25) {
+		printf("Test C89 Types (struct & array members) FAILED: arr_total=%f\n", arr_total);
+		return 0;
+	}
+
+	printf("Test C89 Types (short, long, signed, unsigned, double) PASSED!\n");
+	return 1;
+}
+
 int main()
 {
 	int result;
@@ -1702,13 +1825,14 @@ int main()
 	passed += test_multi_declarators();
 	passed += test_initializer_lists();
 	passed += test_spill_and_chain_fixes();
+	passed += test_c89_numeric_types();
 
-	if (passed == 17) {
-		printf("ALL 17 BUGFIX TESTS PASSED!\n");
+	if (passed == 18) {
+		printf("ALL 18 BUGFIX TESTS PASSED!\n");
 		return 0;
 	}
 	else {
-		printf("SOME TESTS FAILED (%d / 17 passed)\n", passed);
+		printf("SOME TESTS FAILED (%d / 18 passed)\n", passed);
 		return 1;
 	}
 
