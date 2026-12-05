@@ -87,5 +87,13 @@ int resolve_member_offset(ASTNode* node, int* total_offset, DataType* out_type) 
 		}
 		return 1;
 	}
-	return 0;
+
+	// General expression base case: AST_UNOP (*ptr, cast), AST_CALL (fn()->x), AST_TERNARY, etc.
+	*total_offset = 0;
+	*out_type = node->type;
+	return 1;
+}
+
+int align_to(int value, int alignment) {
+	return (value + alignment - 1) & ~(alignment - 1);
 }

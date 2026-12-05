@@ -90,6 +90,7 @@ typedef struct {
 	int is_float;       // 1 if float bit-pattern
 	int int_val;        // Integer/char value or float IEEE-754 bits
 	double float_val;   // Float value for REAL4 emission
+	char str_label[64]; // Optional MASM label for pointer-to-string-literal initializers
 } InitElem;
 
 typedef struct Symbol {
@@ -112,6 +113,7 @@ typedef struct Symbol {
 	struct Symbol* next;
 	InitElem* init_elems;   // Dynamically allocated flat initializer list for .data
 	int init_elem_count;
+	char init_str_label[64]; // Optional MASM label for scalar pointer-to-string initializer
 } Symbol;
 
 typedef struct Member {

@@ -20,6 +20,66 @@ static ASTNode* ensure_float_node(ASTNode* node);
 static ASTNode* ensure_double_node(ASTNode* node);
 static int parse_array_bound(void);
 
+static int is_type_name(Token tok);
+static DataType parse_base_type(void);
+static DataType parse_abstract_declarator(DataType base_type);
+
+static int parse_const_scalar_init(int* out_int, double* out_float) {
+	if (cur_tok.type == TOKEN_LPAREN) {
+		match(TOKEN_LPAREN);
+		if (is_type_name(cur_tok) || cur_tok.type == TOKEN_VOID) {
+			DataType cast_t;
+			memset(&cast_t, 0, sizeof(cast_t));
+			if (cur_tok.type == TOKEN_VOID) {
+				cast_t.kind = TYPE_INT;
+				match(TOKEN_VOID);
+			}
+			else {
+				cast_t = parse_base_type();
+			}
+			cast_t = parse_abstract_declarator(cast_t);
+			match(TOKEN_RPAREN);
+			int ok = parse_const_scalar_init(out_int, out_float);
+			if (ok && cast_t.kind == TYPE_INT && cast_t.base_type == NULL) {
+				*out_float = (double)(*out_int);
+			}
+			return ok;
+		}
+		int ok = parse_const_scalar_init(out_int, out_float);
+		match(TOKEN_RPAREN);
+		return ok;
+	}
+
+	int sign = 1;
+	if (cur_tok.type == TOKEN_MINUS) {
+		sign = -1;
+		match(TOKEN_MINUS);
+	}
+	if (cur_tok.type == TOKEN_INT_LIT) {
+		*out_int = sign * cur_tok.int_val;
+		*out_float = (double)(*out_int);
+		match(TOKEN_INT_LIT);
+		return 1;
+	}
+	if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
+		TokenType lit_tok = cur_tok.type;
+		*out_float = sign * cur_tok.float_val;
+		*out_int = (int)(*out_float);
+		match(lit_tok);
+		return 1;
+	}
+	if (cur_tok.type == TOKEN_IDENT) {
+		Symbol* sym = lookup_symbol(cur_tok.lexeme);
+		if (sym && sym->is_enum_const) {
+			*out_int = sign * sym->init_int;
+			*out_float = (double)(*out_int);
+			match(TOKEN_IDENT);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void append_init_elem(InitElem** list, int* count, int* cap, InitElem elem) {
 	if (*count >= *cap) {
 		*cap = (*cap == 0) ? 16 : (*cap * 2);
@@ -161,13 +221,11 @@ static void parse_init_recursive(
 		return;
 	}
 
-	// 4. Scalar leaf (int, char, float, pointer)
+	// 4. Scalar leaf (int, char, float, double, pointer)
 	int optional_brace = (cur_tok.type == TOKEN_LBRACE);
 	if (optional_brace) match(TOKEN_LBRACE);
 
 	if (is_static_storage) {
-		int sign = 1;
-		if (cur_tok.type == TOKEN_MINUS) { sign = -1; match(TOKEN_MINUS); }
 		InitElem e = { 0 };
 		e.offset = byte_offset;
 		e.size = (type.kind == TYPE_CHAR && type.base_type == NULL) ? 1 :
@@ -175,30 +233,30 @@ static void parse_init_recursive(
 			(type.kind == TYPE_DOUBLE && type.base_type == NULL) ? 8 : 4;
 		e.is_float = ((type.kind == TYPE_FLOAT || type.kind == TYPE_DOUBLE) && type.base_type == NULL);
 
-		if (cur_tok.type == TOKEN_INT_LIT) {
-			e.int_val = sign * cur_tok.int_val;
-			e.float_val = (double)e.int_val;
-			match(TOKEN_INT_LIT);
-		}
-		else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
-			TokenType lit_tok = cur_tok.type;
-			e.float_val = sign * cur_tok.float_val;
-			e.int_val = (int)e.float_val;
-			match(lit_tok);
-		}
-		else if (cur_tok.type == TOKEN_IDENT) {
-			Symbol* sym = lookup_symbol(cur_tok.lexeme);
-			if (sym && sym->is_enum_const) {
-				e.int_val = sign * sym->init_int;
-				e.float_val = (double)e.int_val;
-				match(TOKEN_IDENT);
+		if (type.kind == TYPE_POINTER && cur_tok.type == TOKEN_STRING) {
+			// Store string literal in a hidden static char[] symbol so .data can emit `dd <label>`
+			Symbol* str_sym = (Symbol*)calloc(1, sizeof(Symbol));
+			if (!str_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
+			sprintf(str_sym->name, "__init_str_%d", static_var_counter);
+			sprintf(str_sym->asm_label, "__init_str_%d", static_var_counter++);
+			str_sym->type.kind = TYPE_CHAR;
+			str_sym->type.is_array = 1;
+			str_sym->type.dim_count = 1;
+			str_sym->type.dimensions[0] = cur_tok.int_val + 1;
+			str_sym->is_static = 1;
+			str_sym->is_global_var = 1;
+			str_sym->has_init = 1;
+			for (int si = 0; si <= cur_tok.int_val; si++) {
+				InitElem ce = { si, 1, 0, (si < cur_tok.int_val) ? (unsigned char)cur_tok.lexeme[si] : 0, 0.0, "" };
+				append_init_elem(&str_sym->init_elems, &str_sym->init_elem_count, &str_sym->init_int, ce);
 			}
-			else {
-				fprintf(stderr, "Semantic Error: Non-constant initializer '%s'.\n", cur_tok.lexeme);
-				exit(1);
-			}
+			str_sym->next = sym_table;
+			sym_table = str_sym;
+
+			strcpy(e.str_label, str_sym->asm_label);
+			match(TOKEN_STRING);
 		}
-		else {
+		else if (!parse_const_scalar_init(&e.int_val, &e.float_val)) {
 			fprintf(stderr, "Semantic Error: Constant scalar initializer expected.\n");
 			exit(1);
 		}
@@ -421,6 +479,12 @@ static DataType parse_base_type(void) {
 		match(cur_tok.type);
 	}
 
+	if (cur_tok.type == TOKEN_VOID) {
+		match(TOKEN_VOID);
+		vt.kind = TYPE_INT;
+		return vt;
+	}
+
 	if (cur_tok.type == TOKEN_ENUM) {
 		match(TOKEN_ENUM);
 		return parse_enum_specifier();
@@ -489,7 +553,8 @@ static DataType parse_base_type(void) {
 	}
 
 	if (count == 0 || (has_signed && has_unsigned) || (has_short && has_long)) {
-		fprintf(stderr, "Semantic Error: Invalid combination of type specifiers.\n");
+		fprintf(stderr, "Semantic Error: Invalid combination of type specifiers near '%s' (tok=%d).\n",
+			cur_tok.lexeme, cur_tok.type);
 		exit(1);
 	}
 
@@ -551,7 +616,19 @@ static void skip_func_ptr_params(void) {
 	match(TOKEN_RPAREN);
 }
 
-static int parse_array_bound(void) {
+static int parse_const_array_expr(void);
+
+static int parse_const_array_primary(void) {
+	if (cur_tok.type == TOKEN_LPAREN) {
+		match(TOKEN_LPAREN);
+		int v = parse_const_array_expr();
+		match(TOKEN_RPAREN);
+		return v;
+	}
+	if (cur_tok.type == TOKEN_MINUS) {
+		match(TOKEN_MINUS);
+		return -parse_const_array_primary();
+	}
 	if (cur_tok.type == TOKEN_INT_LIT) {
 		int val = cur_tok.int_val;
 		match(TOKEN_INT_LIT);
@@ -567,6 +644,34 @@ static int parse_array_bound(void) {
 	}
 	fprintf(stderr, "Syntax Error: Expected constant integer array dimension, got '%s'.\n", cur_tok.lexeme);
 	exit(1);
+}
+
+static int parse_const_array_mul(void) {
+	int left = parse_const_array_primary();
+	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_SLASH) {
+		TokenType op = cur_tok.type;
+		match(op);
+		int right = parse_const_array_primary();
+		if (op == TOKEN_STAR) left *= right;
+		else left /= right;
+	}
+	return left;
+}
+
+static int parse_const_array_expr(void) {
+	int left = parse_const_array_mul();
+	while (cur_tok.type == TOKEN_PLUS || cur_tok.type == TOKEN_MINUS) {
+		TokenType op = cur_tok.type;
+		match(op);
+		int right = parse_const_array_mul();
+		if (op == TOKEN_PLUS) left += right;
+		else left -= right;
+	}
+	return left;
+}
+
+static int parse_array_bound(void) {
+	return parse_const_array_expr();
 }
 
 // Parses standard declarators AND function pointer declarators: e.g. (*fp)(int, int) or (*ops[4])(int)
@@ -1071,6 +1176,11 @@ ASTNode* parse_unary(void) {
 		return n;
 	}
 
+	if (cur_tok.type == TOKEN_PLUS) {
+		match(TOKEN_PLUS);
+		return parse_unary();
+	}
+
 	return parse_postfix();
 }
 
@@ -1433,6 +1543,36 @@ ASTNode* parse_struct_or_union_declaration(int is_union) {
 	return parse_struct_or_union_with_tag(is_union, name);
 }
 
+static void make_safe_asm_label(const char* c_name, char* out_label, size_t max_len) {
+	static const char* reserved[] = {
+		"al", "ah", "ax", "eax", "bl", "bh", "bx", "ebx",
+		"cl", "ch", "cx", "ecx", "dl", "dh", "dx", "edx",
+		"si", "esi", "di", "edi", "bp", "ebp", "sp", "esp",
+		"cs", "ds", "es", "ss", "fs", "gs", "st",
+		"byte", "word", "dword", "qword", "real4", "real8",
+		"offset", "ptr", "type", "size", "length", "width", "mask",
+		"name", "title", "end", "proc", "endp", "db", "dw", "dd", "dq", "dup", "equ",
+		0
+	};
+	char lower[64];
+	int k = 0;
+	while (c_name[k] != '\0' && k < 63) {
+		char c = c_name[k];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		lower[k++] = c;
+	}
+	lower[k] = '\0';
+
+	for (int i = 0; reserved[i] != 0; i++) {
+		if (strcmp(lower, reserved[i]) == 0) {
+			snprintf(out_label, max_len, "_c_%s", c_name);
+			return;
+		}
+	}
+	strncpy(out_label, c_name, max_len - 1);
+	out_label[max_len - 1] = '\0';
+}
+
 ASTNode* parse_program(void) {
 
 	// Catch illegal file-scope storage classes early
@@ -1545,7 +1685,6 @@ ASTNode* parse_program(void) {
 	}
 
 	// 5 & 6. Parse pointer asterisks, function-pointer declarator (*name)(...), and identifier name
-	// 5. Save the shared base type (e.g. 'int', 'struct Point') before parsing declarators
 	DataType base_decl_type = decl_type;
 
 	char name[64];
@@ -1599,27 +1738,9 @@ ASTNode* parse_program(void) {
 						decl_type.dimensions[0] = (max_end + sub_sz - 1) / sub_sz;
 					}
 				}
-				else {
-					int sign = 1;
-					if (cur_tok.type == TOKEN_MINUS) {
-						sign = -1;
-						match(TOKEN_MINUS);
-					}
-					if (cur_tok.type == TOKEN_INT_LIT) {
-						init_int = sign * cur_tok.int_val;
-						init_float = (double)init_int;
-						match(TOKEN_INT_LIT);
-					}
-					else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
-						TokenType lit_tok = cur_tok.type;
-						init_float = sign * cur_tok.float_val;
-						init_int = (int)init_float;
-						match(lit_tok);
-					}
-					else {
-						fprintf(stderr, "Semantic Error: Global variable '%s' requires a constant initializer.\n", name);
-						exit(1);
-					}
+				else if (!parse_const_scalar_init(&init_int, &init_float)) {
+					fprintf(stderr, "Semantic Error: Global variable '%s' requires a constant initializer.\n", name);
+					exit(1);
 				}
 			}
 
@@ -1645,7 +1766,7 @@ ASTNode* parse_program(void) {
 				Symbol* g_sym = (Symbol*)calloc(1, sizeof(Symbol));
 				if (!g_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
 				strcpy(g_sym->name, name);
-				strcpy(g_sym->asm_label, name);
+				make_safe_asm_label(name, g_sym->asm_label, sizeof(g_sym->asm_label));
 				g_sym->type = decl_type;
 				g_sym->is_local = 0;
 				g_sym->is_static = is_file_static;
@@ -1713,6 +1834,32 @@ ASTNode* parse_program(void) {
 		char p_name[64];
 		pt = parse_declarator(pt, p_name);
 
+		if (cur_tok.type == TOKEN_LBRACKET) {
+			DataType arr_pt = pt;
+			while (cur_tok.type == TOKEN_LBRACKET) {
+				match(TOKEN_LBRACKET);
+				arr_pt.is_array = 1;
+				if (cur_tok.type == TOKEN_RBRACKET) {
+					arr_pt.dimensions[arr_pt.dim_count++] = 0;
+				}
+				else {
+					arr_pt.dimensions[arr_pt.dim_count++] = parse_array_bound();
+				}
+				match(TOKEN_RBRACKET);
+			}
+			if (arr_pt.dim_count > 1) {
+				for (int d = 0; d < arr_pt.dim_count - 1; d++) {
+					arr_pt.dimensions[d] = arr_pt.dimensions[d + 1];
+				}
+				arr_pt.dim_count--;
+			}
+			else {
+				arr_pt.is_array = 0;
+				arr_pt.dim_count = 0;
+			}
+			pt = make_pointer_to(arr_pt);
+		}
+
 		Symbol* sym = (Symbol*)calloc(1, sizeof(Symbol));
 		if (!sym) { fprintf(stderr, "Out of memory.\n"); exit(1); }
 		strcpy(sym->name, p_name);
@@ -1759,10 +1906,8 @@ ASTNode* parse_program(void) {
 		func_sym->is_variadic = is_var;
 		func_sym->next = sym_table;
 		sym_table = func_sym;
-
 		return create_node(AST_VAR_DECL);
 	}
-
 	// 10. FUNCTION DEFINITION WITH BODY
 	Symbol* existing = lookup_symbol(name);
 	if (existing && !existing->is_global_var && !existing->is_local) {
@@ -1784,18 +1929,14 @@ ASTNode* parse_program(void) {
 		func_sym->next = sym_table;
 		sym_table = func_sym;
 	}
-
 	ASTNode* n = create_node(AST_FUNC_DECL);
 	strcpy(n->name, name);
 	n->body = parse_stmt();
-
 	// Align local variable stack allocation to 16-byte boundary
 	n->int_val = ((max_function_stack_bytes + 15) & ~15) + 16;
-
 	// Reset trackers for the next top-level declaration
 	max_function_stack_bytes = 64;
 	strcpy(current_func_name, "global");
-
 	return n;
 }
 
@@ -1831,10 +1972,11 @@ ASTNode* parse_stmt(void) {
 		return create_node(AST_VAR_DECL);
 	}
 
-	// 2. LOCAL DECLARATIONS: static, extern, auto, register, or type name (supports multi-declarators)
+	// 2. LOCAL DECLARATIONS: static, extern, auto, register, void, or type name
 	if (cur_tok.type == TOKEN_STATIC || cur_tok.type == TOKEN_EXTERN ||
-		cur_tok.type == TOKEN_AUTO || cur_tok.type == TOKEN_REGISTER || is_type_name(cur_tok)
-		|| cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+		cur_tok.type == TOKEN_AUTO || cur_tok.type == TOKEN_REGISTER ||
+		cur_tok.type == TOKEN_VOID || is_type_name(cur_tok) ||
+		cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
 
 		int is_stat = 0;
 		int is_ext = 0;
@@ -1852,23 +1994,27 @@ ASTNode* parse_stmt(void) {
 			exit(1);
 		}
 
-		DataType base_vt = parse_base_type();
+		DataType base_vt;
+		memset(&base_vt, 0, sizeof(base_vt));
+		if (cur_tok.type == TOKEN_VOID) {
+			base_vt.kind = TYPE_INT;
+			match(TOKEN_VOID);
+		}
+		else {
+			base_vt = parse_base_type();
+		}
 
 		char name[64];
 		DataType vt = parse_declarator(base_vt, name);
 
-		// Block-scope function prototype: e.g., extern int helper(int x);
+		// Block-scope function prototype: e.g., extern int helper(int x); or void clear_local_symbols(void);
 		if (cur_tok.type == TOKEN_LPAREN) {
-			if (!is_ext) {
-				fprintf(stderr, "Syntax Error: Nested function definition '%s' is not allowed.\n", name);
-				exit(1);
-			}
 			match(TOKEN_LPAREN);
 			int is_var = 0;
 			while (cur_tok.type != TOKEN_RPAREN) {
 				if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN)
 				{
-					match(TOKEN_VOID); 
+					match(TOKEN_VOID);
 					break;
 				}
 				if (cur_tok.type == TOKEN_ELLIPSIS) {
@@ -1880,9 +2026,18 @@ ASTNode* parse_stmt(void) {
 				parse_base_type();
 				while (cur_tok.type == TOKEN_STAR) match(TOKEN_STAR);
 				if (cur_tok.type == TOKEN_IDENT) match(TOKEN_IDENT);
+				while (cur_tok.type == TOKEN_LBRACKET) {
+					match(TOKEN_LBRACKET);
+					if (cur_tok.type != TOKEN_RBRACKET) parse_array_bound();
+					match(TOKEN_RBRACKET);
+				}
 				if (cur_tok.type == TOKEN_COMMA) match(TOKEN_COMMA);
 			}
 			match(TOKEN_RPAREN);
+			if (cur_tok.type != TOKEN_SEMI) {
+				fprintf(stderr, "Syntax Error: Nested function definition '%s' is not allowed.\n", name);
+				exit(1);
+			}
 			match(TOKEN_SEMI);
 
 			Symbol* existing = lookup_symbol(name);
@@ -1952,21 +2107,8 @@ ASTNode* parse_stmt(void) {
 						}
 					}
 					else {
-						int sign = 1;
-						if (cur_tok.type == TOKEN_MINUS) { sign = -1; match(TOKEN_MINUS); }
-						if (cur_tok.type == TOKEN_INT_LIT) {
-							init_int = sign * cur_tok.int_val;
-							init_float = (double)init_int;
-							match(TOKEN_INT_LIT);
-						}
-						else if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
-							TokenType lit_tok = cur_tok.type;
-							init_float = sign * cur_tok.float_val;
-							init_int = (int)init_float;
-							match(lit_tok);
-						}
-						else {
-							fprintf(stderr, "Semantic Error: Static initializer must be constant.\n");
+						if (!parse_const_scalar_init(&init_int, &init_float)) {
+							fprintf(stderr, "Semantic Error: Constant scalar initializer expected.\n");
 							exit(1);
 						}
 					}
@@ -1988,7 +2130,7 @@ ASTNode* parse_stmt(void) {
 					Symbol* ext_sym = (Symbol*)calloc(1, sizeof(Symbol));
 					if (!ext_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
 					strcpy(ext_sym->name, name);
-					strcpy(ext_sym->asm_label, name);
+					make_safe_asm_label(name, ext_sym->asm_label, sizeof(ext_sym->asm_label));
 					ext_sym->type = vt;
 					ext_sym->is_local = 0;
 					ext_sym->is_extern = 1;

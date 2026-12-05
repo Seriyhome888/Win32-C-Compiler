@@ -323,14 +323,22 @@ void expand_line(const char* input_line, char* output_line) {
 	int line_len = (int)strlen(input_line);
 
 	while (i < line_len) {
-		if (input_line[i] == '"') {
+		// Preserve string ("...") and character ('...') literals verbatim
+		if (input_line[i] == '"' || input_line[i] == '\'') {
+			char quote = input_line[i];
 			output_line[out_idx++] = input_line[i++];
-			while (i < line_len && input_line[i] != '"') {
+			while (i < line_len && input_line[i] != quote) {
 				if (input_line[i] == '\\' && i + 1 < line_len) output_line[out_idx++] = input_line[i++];
 				output_line[out_idx++] = input_line[i++];
 			}
 			if (i < line_len) output_line[out_idx++] = input_line[i++];
 			continue;
+		}
+
+		// Preserve // line comments verbatim so apostrophes in comments don't confuse quotes
+		if (input_line[i] == '/' && i + 1 < line_len && input_line[i + 1] == '/') {
+			while (i < line_len) output_line[out_idx++] = input_line[i++];
+			break;
 		}
 
 		if (isalpha((unsigned char)input_line[i]) || input_line[i] == '_') {
@@ -856,7 +864,11 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir, const ch
 				}
 				int parent_ok = should_emit_code();
 				int cond = parent_ok ? evaluate_if_expression(walk) : 0;
-				if_stack[if_stack_top++] = (IfFrame){ parent_ok, cond, cond, 0 };
+				if_stack[if_stack_top].parent_active = parent_ok;
+				if_stack[if_stack_top].condition_met = cond;
+				if_stack[if_stack_top].branch_taken = cond;
+				if_stack[if_stack_top].else_seen = 0;
+				if_stack_top++;
 				continue;
 			}
 
@@ -867,7 +879,11 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir, const ch
 				sscanf(walk, "%63s", target_macro);
 				int parent_ok = should_emit_code();
 				int cond = parent_ok ? (lookup_macro(target_macro) != NULL) : 0;
-				if_stack[if_stack_top++] = (IfFrame){ parent_ok, cond, cond, 0 };
+				if_stack[if_stack_top].parent_active = parent_ok;
+				if_stack[if_stack_top].condition_met = cond;
+				if_stack[if_stack_top].branch_taken = cond;
+				if_stack[if_stack_top].else_seen = 0;
+				if_stack_top++;
 				continue;
 			}
 
@@ -878,7 +894,11 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir, const ch
 				sscanf(walk, "%63s", target_macro);
 				int parent_ok = should_emit_code();
 				int cond = parent_ok ? (lookup_macro(target_macro) == NULL) : 0;
-				if_stack[if_stack_top++] = (IfFrame){ parent_ok, cond, cond, 0 };
+				if_stack[if_stack_top].parent_active = parent_ok;
+				if_stack[if_stack_top].condition_met = cond;
+				if_stack[if_stack_top].branch_taken = cond;
+				if_stack[if_stack_top].else_seen = 0;
+				if_stack_top++;
 				continue;
 			}
 
