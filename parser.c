@@ -877,10 +877,11 @@ Symbol* lookup_symbol(const char* name) {
 	return best_match;
 }
 
+extern int lexer_line;
 void match(TokenType type) {
 	if (cur_tok.type == type) cur_tok = next_token();
 	else {
-		fprintf(stderr, "Syntax Error: Expected token type %d, got %s\n", type, cur_tok.lexeme);
+		fprintf(stderr, "Syntax Error (line %d): Expected token type %d, got token type %d ('%s')\n", lexer_line, type, cur_tok.type, cur_tok.lexeme);
 		exit(1);
 	}
 }
@@ -1804,6 +1805,11 @@ ASTNode* parse_program(void) {
 	int arg_off = 8; // Standard x86 32-bit EBP offset tracking for arguments (EBP+8, EBP+12...)
 	int is_var = 0;
 
+	if ((decl_type.kind == TYPE_STRUCT || decl_type.kind == TYPE_UNION) &&
+		decl_type.base_type == NULL && !decl_type.is_array && get_type_size(decl_type) > 8) {
+		arg_off = 12; // Reserve [ebp + 8] for hidden sret pointer
+	}
+
 	while (cur_tok.type != TOKEN_RPAREN) {
 		if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN) {
 			match(TOKEN_VOID);
@@ -1868,7 +1874,7 @@ ASTNode* parse_program(void) {
 		sym->offset = arg_off;
 		sym->scope_level = current_scope_level;
 		sym->is_register = param_is_register;
-		arg_off += (pt.kind == TYPE_DOUBLE && pt.base_type == NULL && !pt.is_array) ? 8 : 4;
+		arg_off += pt.is_array ? 4 : ((get_type_size(pt) + 3) & ~3);
 
 		sym->next = sym_table;
 		sym_table = sym;
@@ -2080,11 +2086,13 @@ ASTNode* parse_stmt(void) {
 				match(TOKEN_ASSIGN);
 				has_init = 1;
 
-				int is_agg = (vt.is_array ||
-					((vt.kind == TYPE_STRUCT || vt.kind == TYPE_UNION) && vt.base_type == NULL));
+				int is_agg = (vt.is_array || cur_tok.type == TOKEN_LBRACE);
 
 				if (is_stat) {
-					if (is_agg || cur_tok.type == TOKEN_LBRACE) {
+					int is_stat_agg = (vt.is_array ||
+						((vt.kind == TYPE_STRUCT || vt.kind == TYPE_UNION) && vt.base_type == NULL) ||
+						cur_tok.type == TOKEN_LBRACE);
+					if (is_stat_agg) {
 						ASTNode** dummy_tail = NULL;
 						parse_init_recursive(vt, 0, 1, &init_elems, &init_elem_cnt, &init_elem_cap, NULL, &dummy_tail, NULL);
 						if (vt.is_array && vt.dimensions[0] == 0) {
@@ -2114,14 +2122,14 @@ ASTNode* parse_stmt(void) {
 					}
 				}
 				else {
-					if (is_agg || cur_tok.type == TOKEN_LBRACE) {
+					if (vt.is_array || cur_tok.type == TOKEN_LBRACE) {
 						is_brace_or_str_init = 1;
 					}
 					else {
 						dyn_init_expr = parse_expr();
 					}
 				}
-			}
+			}			
 
 			// Handle block-scope extern variable
 			if (is_ext) {

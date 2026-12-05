@@ -1,12 +1,15 @@
 #include "cc.h"
 #include <ctype.h>
 
+int lexer_line = 1;
+
 static FILE* src_file = NULL;
 static int ch = ' ';
 
 void init_lexer(FILE* src) {
 	src_file = src;
 	ch = fgetc(src_file);
+	lexer_line = 1;
 }
 
 static int parse_escape_sequence(void) {
@@ -70,7 +73,10 @@ Token next_token(void) {
 	memset(&tok, 0, sizeof(tok));
 
 	while (1) {
-		while (isspace((unsigned char)ch)) ch = fgetc(src_file);
+		while (isspace((unsigned char)ch)) {
+			if (ch == '\n') lexer_line++;
+			ch = fgetc(src_file);
+		}
 
 		if (ch == EOF) {
 			tok.type = TOKEN_EOF;

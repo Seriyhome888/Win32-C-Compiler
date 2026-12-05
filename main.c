@@ -67,7 +67,7 @@ int main(int argc, char* argv[]) {
 	}
 
 	// Open the freshly generated preprocessed token stream file for core compilation
-	FILE* f = fopen(staging_file, "r");
+	FILE* f = fopen(staging_file, "rb");
 	if (!f) {
 		fprintf(stderr, "Error: Could not open preprocessed staging source stream.\n");
 		return 1;
