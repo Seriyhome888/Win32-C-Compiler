@@ -18,9 +18,10 @@ static int registered_label_count = 0;
 static char window[WINDOW_SIZE][MAX_LINE];
 static int window_count = 0;
 
-static void clean_line(char* out, const char* in) {
+static void clean_line(char* out, size_t out_size, const char* in) {
 	while (*in && isspace((unsigned char)*in)) in++;
-	strcpy(out, in);
+	strncpy(out, in, out_size - 1);
+	out[out_size - 1] = '\0';
 	size_t len = strlen(out);
 	while (len > 0 && isspace((unsigned char)out[len - 1])) {
 		out[--len] = '\0';
@@ -29,7 +30,7 @@ static void clean_line(char* out, const char* in) {
 
 void peephole_scan_labels(const char* raw_line) {
 	char clean[MAX_LINE] = { 0 };
-	clean_line(clean, raw_line);
+	clean_line(clean, sizeof(clean), raw_line);
 
 	char op[16], target[64];
 	if (sscanf(clean, "%15s %63s", op, target) == 2) {
@@ -101,21 +102,27 @@ static int is_safe_static_or_stack_mem(const char* mem, const char* reg) {
 
 void optimize_and_emit(FILE* out_file, const char* raw_line) {
 	char clean[MAX_LINE] = { 0 };
-	clean_line(clean, raw_line);
+	clean_line(clean, sizeof(clean), raw_line);
 
 	// 1. FILTER: Drop unreferenced layout labels entirely before window buffering
-	char lbl_name[64];
-	if (sscanf(clean, "%63[^:]:", lbl_name) == 1 && strchr(clean, ':') != NULL) {
-		lbl_name[strcspn(lbl_name, " \t\r\n")] = '\0';
-		if (strncmp(lbl_name, "$$L", 3) == 0) {
-			int is_referenced = 0;
-			for (int i = 0; i < registered_label_count; i++) {
-				if (strcmp(label_registry[i], lbl_name) == 0 && label_ref_counts[i] > 0) {
-					is_referenced = 1;
-					break;
+	const char* colon = strchr(clean, ':');
+	const char* semi = strchr(clean, ';');
+	if (colon != NULL && (semi == NULL || colon < semi)) {
+		size_t lbl_len = (size_t)(colon - clean);
+		if (lbl_len > 0 && lbl_len < 64) {
+			char lbl_name[64];
+			memcpy(lbl_name, clean, lbl_len);
+			lbl_name[lbl_len] = '\0';
+			if (strncmp(lbl_name, "$$L", 3) == 0) {
+				int is_referenced = 0;
+				for (int i = 0; i < registered_label_count; i++) {
+					if (strcmp(label_registry[i], lbl_name) == 0 && label_ref_counts[i] > 0) {
+						is_referenced = 1;
+						break;
+					}
 				}
+				if (!is_referenced) return;
 			}
-			if (!is_referenced) return;
 		}
 	}
 
@@ -145,7 +152,7 @@ void optimize_and_emit(FILE* out_file, const char* raw_line) {
 	while (1) {
 		if (window_count >= 1) {
 			char c0[MAX_LINE] = { 0 };
-			clean_line(c0, window[window_count - 1]);
+			clean_line(c0, sizeof(c0), window[window_count - 1]);
 
 			// Rule 1: Identity Move Elimination (mov eax, eax)
 			char r1[16], r2[16];
@@ -161,8 +168,8 @@ void optimize_and_emit(FILE* out_file, const char* raw_line) {
 		if (window_count >= 2) {
 			char c0[MAX_LINE] = { 0 };
 			char c1[MAX_LINE] = { 0 };
-			clean_line(c0, window[window_count - 2]);
-			clean_line(c1, window[window_count - 1]);
+			clean_line(c0, sizeof(c0), window[window_count - 2]);
+			clean_line(c1, sizeof(c1), window[window_count - 1]);
 
 			// Rule 2: Redundant Store/Reload Cleanup (mov [mem], reg; mov reg, [mem])
 			char src_reg[16], dest_mem[64], dest_reg[16], src_mem[64];

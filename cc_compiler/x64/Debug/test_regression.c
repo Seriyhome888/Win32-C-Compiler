@@ -1647,6 +1647,49 @@ int test_c89_numeric_types() {
 	return 1;
 }
 
+signed char ret_neg_char(void) { return -5; }
+unsigned short ret_big_ushort(void) { return 60000; }
+
+int sum_row(const int* row, int cols) {
+	int s = 0;
+	for (int i = 0; i < cols; i++) s += row[i];
+	return s;
+}
+
+int test_compiler_bugfixes(void) {
+	// 1. continue inside switch nested inside a for loop
+	int sum = 0;
+	for (int i = 0; i < 6; i++) {
+		switch (i) {
+		case 2:
+		case 4:
+			continue; // Must jump to loop step (i++), not $$L-1
+		default:
+			sum += i; // 0 + 1 + 3 + 5 = 9
+			break;
+		}
+	}
+
+	// 2. Partial 2D array decay (passing mat[1] as const int*)
+	int mat[2][3] = { { 1, 2, 3 },{ 10, 20, 30 } };
+	int row_sum = sum_row(mat[1], 3); // 60
+
+	// 3. Narrow signed/unsigned function return extension
+	int c_ext = ret_neg_char();       // -5
+	int us_ext = ret_big_ushort();    // 60000
+
+	// 4. const / volatile qualifiers
+	const volatile int cv_val = 42;
+	const int* const p_cv = (const int*)&cv_val;
+
+	if (sum == 9 && row_sum == 60 && c_ext == -5 && us_ext == 60000 && *p_cv == 42) {
+		printf("Compiler Bugfixes (switch-continue, 2D decay, narrow return, const) PASSED!\n");
+		return 1;
+	}
+	printf("Compiler Bugfixes FAILED: sum=%d, row=%d, c=%d, us=%d\n", sum, row_sum, c_ext, us_ext);
+	return 0;
+}
+
 int main()
 {
 	int result;
@@ -1826,13 +1869,14 @@ int main()
 	passed += test_initializer_lists();
 	passed += test_spill_and_chain_fixes();
 	passed += test_c89_numeric_types();
+	passed += test_compiler_bugfixes();
 
-	if (passed == 18) {
-		printf("ALL 18 BUGFIX TESTS PASSED!\n");
+	if (passed == 19) {
+		printf("ALL 19 BUGFIX TESTS PASSED!\n");
 		return 0;
 	}
 	else {
-		printf("SOME TESTS FAILED (%d / 18 passed)\n", passed);
+		printf("SOME TESTS FAILED (%d / 19 passed)\n", passed);
 		return 1;
 	}
 

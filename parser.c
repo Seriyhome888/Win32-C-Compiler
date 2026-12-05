@@ -400,7 +400,8 @@ static int is_type_name(Token tok) {
 	if (tok.type == TOKEN_CHAR || tok.type == TOKEN_SHORT || tok.type == TOKEN_INT ||
 		tok.type == TOKEN_LONG || tok.type == TOKEN_SIGNED || tok.type == TOKEN_UNSIGNED ||
 		tok.type == TOKEN_FLOAT || tok.type == TOKEN_DOUBLE ||
-		tok.type == TOKEN_STRUCT || tok.type == TOKEN_UNION || tok.type == TOKEN_ENUM) {
+		tok.type == TOKEN_STRUCT || tok.type == TOKEN_UNION || tok.type == TOKEN_ENUM ||
+		tok.type == TOKEN_CONST || tok.type == TOKEN_VOLATILE) {
 		return 1;
 	}
 	if (tok.type == TOKEN_IDENT) {
@@ -415,6 +416,10 @@ static int is_type_name(Token tok) {
 static DataType parse_base_type(void) {
 	DataType vt;
 	memset(&vt, 0, sizeof(vt));
+
+	while (cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+		match(cur_tok.type);
+	}
 
 	if (cur_tok.type == TOKEN_ENUM) {
 		match(TOKEN_ENUM);
@@ -464,7 +469,8 @@ static DataType parse_base_type(void) {
 	while (cur_tok.type == TOKEN_SIGNED || cur_tok.type == TOKEN_UNSIGNED ||
 		cur_tok.type == TOKEN_SHORT || cur_tok.type == TOKEN_LONG ||
 		cur_tok.type == TOKEN_CHAR || cur_tok.type == TOKEN_INT ||
-		cur_tok.type == TOKEN_FLOAT || cur_tok.type == TOKEN_DOUBLE) {
+		cur_tok.type == TOKEN_FLOAT || cur_tok.type == TOKEN_DOUBLE ||
+		cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
 		switch (cur_tok.type) {
 		case TOKEN_SIGNED:   has_signed++; break;
 		case TOKEN_UNSIGNED: has_unsigned++; break;
@@ -474,9 +480,11 @@ static DataType parse_base_type(void) {
 		case TOKEN_INT:      has_int++; break;
 		case TOKEN_FLOAT:    has_float++; break;
 		case TOKEN_DOUBLE:   has_double++; break;
-		default: break;
+		default: break; // TOKEN_CONST / TOKEN_VOLATILE
 		}
-		count++;
+		if (cur_tok.type != TOKEN_CONST && cur_tok.type != TOKEN_VOLATILE) {
+			count++;
+		}
 		match(cur_tok.type);
 	}
 
@@ -486,11 +494,11 @@ static DataType parse_base_type(void) {
 	}
 
 	vt.is_unsigned = (has_unsigned > 0);
-	if (has_double)      vt.kind = TYPE_DOUBLE; // covers 'double' and 'long double'
+	if (has_double)      vt.kind = TYPE_DOUBLE;
 	else if (has_float)  vt.kind = TYPE_FLOAT;
 	else if (has_char)   vt.kind = TYPE_CHAR;
 	else if (has_short)  vt.kind = TYPE_SHORT;
-	else                 vt.kind = TYPE_INT;    // covers 'int', 'long', 'signed', 'unsigned'
+	else                 vt.kind = TYPE_INT;
 	return vt;
 }
 
@@ -563,9 +571,14 @@ static int parse_array_bound(void) {
 
 // Parses standard declarators AND function pointer declarators: e.g. (*fp)(int, int) or (*ops[4])(int)
 static DataType parse_declarator(DataType base_type, char* out_name) {
-	while (cur_tok.type == TOKEN_STAR) {
-		match(TOKEN_STAR);
-		base_type = make_pointer_to(base_type);
+	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+		if (cur_tok.type == TOKEN_STAR) {
+			match(TOKEN_STAR);
+			base_type = make_pointer_to(base_type);
+		}
+		else {
+			match(cur_tok.type);
+		}
 	}
 
 	// Check for function pointer grouping: (*name...)
@@ -612,9 +625,14 @@ static DataType parse_declarator(DataType base_type, char* out_name) {
 // Parses abstract pointer and function-pointer suffixes (no identifier name):
 // e.g., "*", "**", "(*)(int, int)", "(**)(void)"
 static DataType parse_abstract_declarator(DataType base_type) {
-	while (cur_tok.type == TOKEN_STAR) {
-		match(TOKEN_STAR);
-		base_type = make_pointer_to(base_type);
+	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+		if (cur_tok.type == TOKEN_STAR) {
+			match(TOKEN_STAR);
+			base_type = make_pointer_to(base_type);
+		}
+		else {
+			match(cur_tok.type);
+		}
 	}
 
 	// Check for abstract function pointer grouping: (*)(params...)
@@ -1666,6 +1684,10 @@ ASTNode* parse_program(void) {
 	int is_var = 0;
 
 	while (cur_tok.type != TOKEN_RPAREN) {
+		if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN) {
+			match(TOKEN_VOID);
+			break;
+		}
 		if (cur_tok.type == TOKEN_ELLIPSIS) {
 			is_var = 1;
 			match(TOKEN_ELLIPSIS);
@@ -1811,7 +1833,8 @@ ASTNode* parse_stmt(void) {
 
 	// 2. LOCAL DECLARATIONS: static, extern, auto, register, or type name (supports multi-declarators)
 	if (cur_tok.type == TOKEN_STATIC || cur_tok.type == TOKEN_EXTERN ||
-		cur_tok.type == TOKEN_AUTO || cur_tok.type == TOKEN_REGISTER || is_type_name(cur_tok)) {
+		cur_tok.type == TOKEN_AUTO || cur_tok.type == TOKEN_REGISTER || is_type_name(cur_tok)
+		|| cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
 
 		int is_stat = 0;
 		int is_ext = 0;
@@ -1843,6 +1866,11 @@ ASTNode* parse_stmt(void) {
 			match(TOKEN_LPAREN);
 			int is_var = 0;
 			while (cur_tok.type != TOKEN_RPAREN) {
+				if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN)
+				{
+					match(TOKEN_VOID); 
+					break;
+				}
 				if (cur_tok.type == TOKEN_ELLIPSIS) {
 					is_var = 1;
 					match(TOKEN_ELLIPSIS);
@@ -2146,18 +2174,35 @@ ASTNode* parse_stmt(void) {
 	}
 
 	if (cur_tok.type == TOKEN_FOR) {
+		enter_scope();
+		ASTNode* wrap = create_node(AST_BLOCK);
 		ASTNode* n = create_node(AST_FOR);
 		match(TOKEN_FOR);
 		match(TOKEN_LPAREN);
-		if (cur_tok.type != TOKEN_SEMI) n->left = parse_expr();
-		match(TOKEN_SEMI);
+		if (cur_tok.type != TOKEN_SEMI) {
+			if (is_type_name(cur_tok) || cur_tok.type == TOKEN_REGISTER || cur_tok.type == TOKEN_AUTO) {
+				wrap->body = parse_stmt(); // Consumes declaration + ';'
+				wrap->body->next = n;
+			}
+			else {
+				n->left = parse_expr();
+				match(TOKEN_SEMI);
+				wrap->body = n;
+			}
+		}
+		else {
+			match(TOKEN_SEMI);
+			wrap->body = n;
+		}
 		if (cur_tok.type != TOKEN_SEMI) n->cond = parse_expr();
 		match(TOKEN_SEMI);
 		if (cur_tok.type != TOKEN_RPAREN) n->right = parse_expr();
 		match(TOKEN_RPAREN);
 		n->body = parse_stmt();
-		return n;
+		exit_scope();
+		return wrap;
 	}
+
 	if (cur_tok.type == TOKEN_BREAK) { ASTNode* n = create_node(AST_BREAK); match(TOKEN_BREAK); match(TOKEN_SEMI); return n; }
 	if (cur_tok.type == TOKEN_CONTINUE) { ASTNode* n = create_node(AST_CONTINUE); match(TOKEN_CONTINUE); match(TOKEN_SEMI); return n; }
 	if (cur_tok.type == TOKEN_RETURN) {

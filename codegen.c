@@ -435,29 +435,23 @@ static int get_array_element_size(DataType type) {
 
 void compile_array_offset(ASTNode* node, int* dim, Symbol* sym, int* r_out) {
 	if (node->left->kind == AST_ARRAY_ACCESS) {
-		// 1. Walk down to the deepest nested sub-bracket layer first
 		compile_array_offset(node->left, dim, sym, r_out);
 		(*dim)++;
 
-		// 2. Multiply the accumulated index by the current dimension's size bound
 		int r_mul = allocate_register();
 		printf("    mov %s, %d\n", reg_names[r_mul], sym->type.dimensions[*dim]);
 		printf("    imul %s, %s\n", reg_names[*r_out], reg_names[r_mul]);
 		free_register(r_mul);
 
-		// 3. Evaluate and add the current dimension index expression
 		emit_code(node->right);
-		int r_next = node->right->int_val;
-		r_next = ensure_register_loaded(r_next);
+		int r_next = ensure_register_loaded(node->right->int_val);
 		printf("    add %s, %s\n", reg_names[*r_out], reg_names[r_next]);
 		free_register(r_next);
 	}
 	else {
-		// Base Case: Deepest dimension layer (e.g., the first index parsed)
 		*dim = 0;
 		emit_code(node->right);
-		*r_out = node->right->int_val;
-		*r_out = ensure_register_loaded(*r_out);
+		*r_out = ensure_register_loaded(node->right->int_val);
 	}
 }
 
@@ -476,6 +470,11 @@ static int emit_subscript_address(ASTNode* node, DataType* out_elem_type) {
 			int dim = 0, r_off = -1;
 			compile_array_offset(node, &dim, sym, &r_off);
 			r_off = ensure_register_loaded(r_off);
+
+			// Multiply by any remaining trailing dimensions (for partial indexing like matrix[1])
+			for (int rem_d = dim + 1; rem_d < sym->type.dim_count; rem_d++) {
+				printf("    imul %s, %d\n", reg_names[r_off], sym->type.dimensions[rem_d]);
+			}
 
 			int elem_size = get_array_element_size(sym->type);
 			if (elem_size == 4) {
@@ -501,8 +500,18 @@ static int emit_subscript_address(ASTNode* node, DataType* out_elem_type) {
 
 			if (out_elem_type) {
 				*out_elem_type = sym->type;
-				out_elem_type->is_array = 0;
-				out_elem_type->dim_count = 0;
+				if (sym->type.dim_count > dim + 1) {
+					int rem = sym->type.dim_count - (dim + 1);
+					for (int d = 0; d < rem; d++) {
+						out_elem_type->dimensions[d] = sym->type.dimensions[dim + 1 + d];
+					}
+					out_elem_type->dim_count = rem;
+					out_elem_type->is_array = 1;
+				}
+				else {
+					out_elem_type->is_array = 0;
+					out_elem_type->dim_count = 0;
+				}
 			}
 			return r_ad;
 		}
@@ -1224,11 +1233,27 @@ void emit_code(ASTNode* node) {
 		}
 		break;
 	}
+
 	case AST_ARRAY_ACCESS: {
 		DataType elem_type;
 		int r_ad = emit_subscript_address(node, &elem_type);
-		node->type = elem_type;
-		if (is_double_scalar(elem_type)) {
+		if (elem_type.is_array) {
+			DataType decayed = elem_type;
+			if (decayed.dim_count > 1) {
+				for (int d = 0; d < decayed.dim_count - 1; d++) {
+					decayed.dimensions[d] = decayed.dimensions[d + 1];
+				}
+				decayed.dim_count--;
+			}
+			else {
+				decayed.is_array = 0;
+				decayed.dim_count = 0;
+			}
+			node->type = make_pointer_to(decayed);
+			node->int_val = r_ad;
+		}
+		else if (is_double_scalar(elem_type)) {
+			node->type = elem_type;
 			int tmp = allocate_double_temp();
 			printf("    movsd xmm0, qword ptr [%s]\n", reg_names[r_ad]);
 			emit_double_store_xmm0(tmp);
@@ -1236,11 +1261,13 @@ void emit_code(ASTNode* node) {
 			node->int_val = tmp;
 		}
 		else {
+			node->type = elem_type;
 			emit_scalar_load_mem(r_ad, elem_type, reg_names[r_ad]);
 			node->int_val = r_ad;
 		}
 		break;
 	}
+
 	case AST_ASSIGN: {
 		node->int_val = -1;
 		// Special Case: Address-of Reference Mapping (& optimization)
@@ -1765,7 +1792,23 @@ void emit_code(ASTNode* node) {
 		break;
 	}
 	case AST_BREAK:    printf("    jmp $$L%d\n", loop_stack[loop_stack_top - 1].end_lbl); break;
-	case AST_CONTINUE: printf("    jmp $$L%d\n", loop_stack[loop_stack_top - 1].cond_lbl); break;
+
+	case AST_CONTINUE: {
+		int target_lbl = -1;
+		for (int i = loop_stack_top - 1; i >= 0; i--) {
+			if (loop_stack[i].cond_lbl != -1) {
+				target_lbl = loop_stack[i].cond_lbl;
+				break;
+			}
+		}
+		if (target_lbl == -1) {
+			fprintf(stderr, "Semantic Error: 'continue' statement not within a loop.\n");
+			exit(1);
+		}
+		printf("    jmp $$L%d\n", target_lbl);
+		break;
+	}
+
 	case AST_RETURN: {
 		if (node->left) {
 			emit_code(node->left);
@@ -1908,6 +1951,16 @@ void emit_code(ASTNode* node) {
 			}
 			else {
 				printf("    mov %s, eax\n", reg_names[r]);
+				DataType ret_t = node->type;
+				if (func_sym && func_sym->type.kind == TYPE_FUNC && func_sym->type.base_type) {
+					ret_t = *(func_sym->type.base_type);
+				}
+				if (is_char_scalar(ret_t)) {
+					printf("    %s %s, %s\n", ret_t.is_unsigned ? "movzx" : "movsx", reg_names[r], reg_names_8[r]);
+				}
+				else if (is_short_scalar(ret_t)) {
+					printf("    %s %s, %s\n", ret_t.is_unsigned ? "movzx" : "movsx", reg_names[r], reg_names_16[r]);
+				}
 			}
 			if (r_was_spilled) {
 				for (int i = 2; i >= 0; i--) {
