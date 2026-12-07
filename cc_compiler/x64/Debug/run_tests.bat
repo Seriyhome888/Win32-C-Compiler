@@ -8,6 +8,13 @@ set INC_DIR=.\include
 set MASM_BIN=C:\masm32\bin
 set MASM_LIB=C:\masm32\lib
 
+if /i "%~1"=="cc1" (
+    set CC=cc1.exe
+) else if /i "%~1"=="cc2" ( 
+    set CC=cc2.exe
+)
+echo Using compiler: %CC%
+
 :: Add MASM32 to PATH if installed in C:\masm32 and ml.exe is not already in PATH
 where ml.exe >nul 2>&1
 if errorlevel 1 (

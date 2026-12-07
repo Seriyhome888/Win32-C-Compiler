@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "internal.h"
 #include "pragma_once_header.h"
 #include "pragma_once_header.h"
@@ -54,6 +55,32 @@ int test_pragma_once() {
     return 0;
 }
 
+int test_predefined_macros(void) {
+    int line_num = __LINE__;
+    const char* file_name = __FILE__;
+    const char* build_date = __DATE__;
+    const char* build_time = __TIME__;
+
+#if !defined(__STDC__) || (__STDC__ != 1)
+    return 0;
+#endif
+
+    if (__STDC__ == 1 &&
+        line_num > 0 &&
+        file_name[0] != '\0' &&
+        build_date[0] != '\0' &&
+        build_time[2] == ':') {
+
+        printf("line_num=%d\r\n", line_num);
+        printf("file_name='%s'\r\n", file_name);
+        printf("build_date='%s'\r\n", build_date);
+        printf("build_time='%s'\r\n", build_time);
+
+        return 1;
+    }
+    return 0;
+}
+
 int test_pipeline() {
     int local_buffer;
     int check_limit;
@@ -79,6 +106,12 @@ int test_pipeline() {
     if (!test_pragma_once()) {
         return 3;
     }
+
+    if (!test_predefined_macros()) {
+        return 4;
+    }
+
+    printf("local_buffer=%d\r\n", local_buffer);
 
     return local_buffer; // Returns 128 (BUFFER_SCALE) as expected by run_tests.bat
 }

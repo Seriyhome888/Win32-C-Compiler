@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 
 #define MAX_LINE_LEN 2048
 #define MAX_NAME_LEN 64
@@ -15,10 +16,68 @@
 #define MAX_INCLUDE_DIRS 32
 #define MAX_PATH_LEN 260
 
+#define MAX_PRAGMA_ONCE 128
+
+static char active_file[MAX_PATH_LEN] = "";
+static int active_line = 1;
+static char predef_date[32] = "\"Jan  1 1970\"";
+static char predef_time[32] = "\"00:00:00\"";
+
+static void init_predefined_datetime(void) {
+	static const char* months[] = {
+		"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+	};
+	time_t now = time(NULL);
+	struct tm* t = localtime(&now);
+	if (t) {
+		// C89 requires space-padded day ("Dec  7 2026", not "Dec 07 2026")
+		snprintf(predef_date, sizeof(predef_date), "\"%s %2d %04d\"",
+			months[t->tm_mon], t->tm_mday, t->tm_year + 1900);
+		snprintf(predef_time, sizeof(predef_time), "\"%02d:%02d:%02d\"",
+			t->tm_hour, t->tm_min, t->tm_sec);
+	}
+}
+
+static void format_escaped_file_literal(const char* path, char* out, size_t max_len) {
+	size_t j = 0;
+	if (j < max_len - 1) out[j++] = '"';
+	for (size_t i = 0; path[i] != '\0' && j < max_len - 3; i++) {
+		if (path[i] == '\\' || path[i] == '"') {
+			out[j++] = '\\';
+		}
+		out[j++] = path[i];
+	}
+	if (j < max_len - 1) out[j++] = '"';
+	out[j] = '\0';
+}
+
+static int try_expand_predefined(const char* ident, char* out_buf, size_t max_len) {
+	if (strcmp(ident, "__LINE__") == 0) {
+		snprintf(out_buf, max_len, "%d", active_line);
+		return 1;
+	}
+	if (strcmp(ident, "__FILE__") == 0) {
+		format_escaped_file_literal(active_file, out_buf, max_len);
+		return 1;
+	}
+	if (strcmp(ident, "__DATE__") == 0) {
+		snprintf(out_buf, max_len, "%s", predef_date);
+		return 1;
+	}
+	if (strcmp(ident, "__TIME__") == 0) {
+		snprintf(out_buf, max_len, "%s", predef_time);
+		return 1;
+	}
+	if (strcmp(ident, "__STDC__") == 0) {
+		snprintf(out_buf, max_len, "1");
+		return 1;
+	}
+	return 0;
+}
+
 static char include_dirs[MAX_INCLUDE_DIRS][MAX_PATH_LEN];
 static int include_dir_count = 0;
-
-#define MAX_PRAGMA_ONCE 128
 
 static char pragma_once_files[MAX_PRAGMA_ONCE][MAX_PATH_LEN];
 static int pragma_once_count = 0;
@@ -231,6 +290,8 @@ static int read_logical_line(FILE* src, char* out_buf, int max_len) {
 		return 0; // EOF
 	}
 
+	active_line++;
+
 	while (1) {
 		size_t len = strlen(phys);
 		while (len > 0 && (phys[len - 1] == '\n' || phys[len - 1] == '\r')) {
@@ -253,6 +314,7 @@ static int read_logical_line(FILE* src, char* out_buf, int max_len) {
 
 		if (!has_splice) break;
 		if (!fgets(phys, sizeof(phys), src)) break;
+		active_line++;
 	}
 
 	return 1;
@@ -350,6 +412,13 @@ void expand_line(const char* input_line, char* output_line) {
 				i++;
 			}
 			token_buf[tok_len] = '\0';
+
+			char predef_val[MAX_PATH_LEN * 2];
+			if (try_expand_predefined(token_buf, predef_val, sizeof(predef_val))) {
+				int plen = (int)strlen(predef_val);
+				for (int p = 0; p < plen; p++) output_line[out_idx++] = predef_val[p];
+				continue;
+			}
 
 			MacroNode* macro = lookup_macro(token_buf);
 			if (macro) {
@@ -505,7 +574,13 @@ static void resolve_defined_operators(const char* src, char* dst, int max_len) {
 					i++; // Consume ')'
 				}
 
-				dst[out++] = (lookup_macro(target) != NULL) ? '1' : '0';
+				int is_def = (lookup_macro(target) != NULL) ||
+					(strcmp(target, "__STDC__") == 0) ||
+					(strcmp(target, "__LINE__") == 0) ||
+					(strcmp(target, "__FILE__") == 0) ||
+					(strcmp(target, "__DATE__") == 0) ||
+					(strcmp(target, "__TIME__") == 0);
+				dst[out++] = is_def ? '1' : '0';
 				dst[out++] = ' ';
 			}
 			else {
@@ -851,7 +926,20 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir, const ch
 
 				char next_dir[MAX_PATH_LEN] = { 0 };
 				extract_parent_dir(resolved_path, next_dir, sizeof(next_dir));
+
+				char prev_file[MAX_PATH_LEN];
+				int prev_line = active_line;
+				strcpy(prev_file, active_file);
+
+				strncpy(active_file, resolved_path, MAX_PATH_LEN - 1);
+				active_file[MAX_PATH_LEN - 1] = '\0';
+				active_line = 0; // Increments to 1 on first read_logical_line()
+
 				process_file_stream(inc_file, out, next_dir, resolved_path);
+
+				strcpy(active_file, prev_file);
+				active_line = prev_line;
+
 				fclose(inc_file);
 				continue;
 			}
@@ -1034,6 +1122,12 @@ int run_preprocessor(const char* input_filename, const char* output_filename) {
 
 	if_stack_top = 0;
 	pragma_once_count = 0;
+
+	strncpy(active_file, input_filename, MAX_PATH_LEN - 1);
+	active_file[MAX_PATH_LEN - 1] = '\0';
+	active_line = 0; // Increments to 1 on first read_logical_line()
+	init_predefined_datetime();
+
 	process_file_stream(src, out, root_dir, input_filename);
 
 	if (if_stack_top > 0) {
