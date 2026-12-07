@@ -1690,6 +1690,160 @@ int test_compiler_bugfixes(void) {
 	return 0;
 }
 
+int test_double_conditions(void) {
+	// 1. while (d) with bare double countdown to 0.0
+	double w = 3.0;
+	int w_iters = 0;
+	while (w) {
+		w -= 1.0;
+		w_iters++;
+	}
+
+	// 2. do { ... } while (d); with non-zero and negative zero (-0.0)
+	double dw = 2.5;
+	int dw_iters = 0;
+	do {
+		dw -= 1.25;
+		dw_iters++;
+	} while (dw);
+
+	double neg_zero = -0.0;
+	int nz_runs = 0;
+	do {
+		nz_runs++;
+	} while (neg_zero); // Must execute body once and exit on -0.0
+
+	// 3. for (; d; ) with bare double condition
+	double f = 4.0;
+	int f_iters = 0;
+	for (; f; f -= 2.0) {
+		f_iters++;
+	}
+
+	// 4. if (d) and ternary (d ? a : b) with bare double conditions
+	double d_true = -0.5;
+	double d_false = 0.0;
+	int if_ok = 0;
+	if (d_true) {
+		if (!d_false) {
+			if_ok = 1;
+		}
+	}
+	int tern_val = d_false ? 100 : (d_true ? 200 : 300);
+
+	if (w_iters == 3 && dw_iters == 2 && nz_runs == 1 &&
+		f_iters == 2 && if_ok == 1 && tern_val == 200) {
+		printf("Bare Double Conditions (while, do-while, for, if, ?:, -0.0) PASSED!\n");
+		return 1;
+	}
+
+	printf("Bare Double Conditions FAILED: w=%d, dw=%d, nz=%d, f=%d, if=%d, tern=%d\n",
+		w_iters, dw_iters, nz_runs, f_iters, if_ok, tern_val);
+	return 0;
+}
+
+// <= 4 bytes (returned in EAX)
+struct Tiny4 {
+	short a;
+	char b;
+	char c;
+};
+
+// 5..8 bytes (returned in EAX:EDX)
+struct Pair8 {
+	int a;
+	int b;
+};
+
+// > 8 bytes (returned via hidden sret pointer at [ebp + 8])
+struct Big16 {
+	int w;
+	int x;
+	int y;
+	int z;
+};
+
+union WordUnion4 {
+	int i;
+	short s[2];
+};
+
+struct Tiny4 transform_tiny4(struct Tiny4 in_val, int delta) {
+	struct Tiny4 out;
+	out.a = in_val.a + delta;
+	out.b = in_val.b + 1;
+	out.c = in_val.c + 2;
+	return out;
+}
+
+struct Pair8 swap_and_scale_pair8(struct Pair8 p, int factor) {
+	struct Pair8 res;
+	res.a = p.b * factor;
+	res.b = p.a * factor;
+	return res;
+}
+
+struct Big16 add_big16(struct Big16 lhs, struct Big16 rhs) {
+	struct Big16 sum;
+	sum.w = lhs.w + rhs.w;
+	sum.x = lhs.x + rhs.x;
+	sum.y = lhs.y + rhs.y;
+	sum.z = lhs.z + rhs.z;
+	return sum;
+}
+
+union WordUnion4 bump_union4(union WordUnion4 u, short add_lo, short add_hi) {
+	u.s[0] += add_lo;
+	u.s[1] += add_hi;
+	return u;
+}
+
+int test_struct_by_value(void) {
+	// 1. <= 4 bytes struct pass & return (EAX)
+	struct Tiny4 t_in = { 100, 10, 20 };
+	struct Tiny4 t_out = transform_tiny4(t_in, 50);
+	// Verify caller copy was NOT mutated (true pass-by-value)
+	if (t_in.a != 100 || t_out.a != 150 || t_out.b != 11 || t_out.c != 22) {
+		printf("Struct By-Value (<=4 bytes) FAILED: in.a=%d, out=(%d,%d,%d)\n",
+			t_in.a, t_out.a, t_out.b, t_out.c);
+		return 0;
+	}
+
+	// 2. 5..8 bytes struct pass, return (EAX:EDX), and chained member access
+	struct Pair8 p_in = { 3, 7 };
+	struct Pair8 p_out = swap_and_scale_pair8(p_in, 10);
+	int direct_b = swap_and_scale_pair8(p_in, 4).b; // 3 * 4 = 12
+	if (p_in.a != 3 || p_out.a != 70 || p_out.b != 30 || direct_b != 12) {
+		printf("Struct By-Value (5..8 bytes) FAILED: out=(%d,%d), direct_b=%d\n",
+			p_out.a, p_out.b, direct_b);
+		return 0;
+	}
+
+	// 3. > 8 bytes struct pass & hidden sret return ([ebp + 8])
+	struct Big16 b1 = { 1, 2, 3, 4 };
+	struct Big16 b2 = { 10, 20, 30, 40 };
+	struct Big16 b_sum = add_big16(b1, b2);
+	int direct_z = add_big16(b1, b2).z; // 44
+	if (b1.w != 1 || b_sum.w != 11 || b_sum.x != 22 || b_sum.y != 33 || b_sum.z != 44 || direct_z != 44) {
+		printf("Struct By-Value (>8 bytes sret) FAILED: sum=(%d,%d,%d,%d), direct_z=%d\n",
+			b_sum.w, b_sum.x, b_sum.y, b_sum.z, direct_z);
+		return 0;
+	}
+
+	// 4. Union pass-by-value & return-by-value
+	union WordUnion4 u_in;
+	u_in.s[0] = 5;
+	u_in.s[1] = 8;
+	union WordUnion4 u_out = bump_union4(u_in, 10, 20);
+	if (u_in.s[0] != 5 || u_out.s[0] != 15 || u_out.s[1] != 28) {
+		printf("Union By-Value FAILED: out=(%d,%d)\n", u_out.s[0], u_out.s[1]);
+		return 0;
+	}
+
+	printf("Struct & Union By-Value (<=4B, 5..8B, >8B sret) PASSED!\n");
+	return 1;
+}
+
 int main()
 {
 	int result;
@@ -1870,13 +2024,15 @@ int main()
 	passed += test_spill_and_chain_fixes();
 	passed += test_c89_numeric_types();
 	passed += test_compiler_bugfixes();
+	passed += test_double_conditions();
+	passed += test_struct_by_value();
 
-	if (passed == 19) {
-		printf("ALL 19 BUGFIX TESTS PASSED!\n");
+	if (passed == 21) {
+		printf("ALL 21 BUGFIX TESTS PASSED!\n");
 		return 0;
 	}
 	else {
-		printf("SOME TESTS FAILED (%d / 19 passed)\n", passed);
+		printf("SOME TESTS FAILED (%d / 21 passed)\n", passed);
 		return 1;
 	}
 

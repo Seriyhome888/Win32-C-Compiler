@@ -814,18 +814,42 @@ static void reclaim_unused_double_temps(void) {
 		spill_stack_offset = spill_base_offset;
 	}
 }
+
+static void emit_cond_branch(ASTNode* cond_expr, int target_lbl, int jump_if_zero) {
+	emit_code(cond_expr);
+	if (is_double_scalar(cond_expr->type)) {
+		emit_double_load_xmm0(cond_expr->int_val);
+		printf("    xorpd xmm1, xmm1\n");
+		printf("    ucomisd xmm0, xmm1\n");
+		if (jump_if_zero) {
+			printf("    je $$L%d\n", target_lbl);
+		}
+		else {
+			printf("    jne $$L%d\n", target_lbl);
+		}
+	}
+	else {
+		int hw_cond = ensure_register_loaded(cond_expr->int_val);
+		printf("    cmp %s, 0\n", reg_names[hw_cond]);
+		if (jump_if_zero) {
+			printf("    je $$L%d\n", target_lbl);
+		}
+		else {
+			printf("    jne $$L%d\n", target_lbl);
+		}
+		free_register(cond_expr->int_val);
+	}
+}
+
 void emit_code(ASTNode* node) {
 	if (!node) return;
 	switch (node->kind) {
+
 	case AST_TERNARY: {
 		int l_false = gen_label();
 		int l_end = gen_label();
-		// 1. Evaluate condition and branch
-		emit_code(node->cond);
-		int hw_cond = ensure_register_loaded(node->cond->int_val);
-		printf("    cmp %s, 0\n", reg_names[hw_cond]);
-		printf("    je $$L%d\n", l_false);
-		free_register(node->cond->int_val);
+		emit_cond_branch(node->cond, l_false, 1);
+
 		if (is_double_scalar(node->type)) {
 			int out_tmp = allocate_double_temp();
 			// True branch
@@ -870,6 +894,7 @@ void emit_code(ASTNode* node) {
 		}
 		break;
 	}
+
 	case AST_POST_INC:
 	case AST_POST_DEC: {
 		emit_inc_dec(node, node->kind == AST_POST_INC, 1);
@@ -1202,16 +1227,17 @@ void emit_code(ASTNode* node) {
 				}
 				if (save_ecx) printf("    pop ecx\n");
 			}
+
 			else if (node->op == TOKEN_SLASH || node->op == TOKEN_PERCENT) {
-				int ext_eax_active = (hw_owner[0] != -1 && rl != 0 && rr != 0);
-				int ext_edx_active = (hw_owner[2] != -1 && rl != 2 && rr != 2);
-				if (ext_eax_active) printf("    push eax\n");
-				if (ext_edx_active) printf("    push edx\n");
+				int save_eax = (hw_owner[0] != -1 && rl != 0);
+				int save_edx = (hw_owner[2] != -1 && rl != 2);
+				if (save_eax) printf("    push eax\n");
+				if (save_edx) printf("    push edx\n");
 				if (rl != 0) printf("    mov eax, %s\n", reg_names[rl]);
 				if (is_unsigned) printf("    xor edx, edx\n");
 				else             printf("    cdq\n");
 				const char* div_op = is_unsigned ? "div" : "idiv";
-				if (rr == 0)      printf("    %s dword ptr [esp + %d]\n", div_op, (ext_edx_active ? 4 : 0));
+				if (rr == 0)      printf("    %s dword ptr [esp + %d]\n", div_op, (save_edx ? 4 : 0));
 				else if (rr == 2) printf("    %s dword ptr [esp]\n", div_op);
 				else              printf("    %s %s\n", div_op, reg_names[rr]);
 				if (node->op == TOKEN_SLASH) {
@@ -1220,11 +1246,12 @@ void emit_code(ASTNode* node) {
 				else {
 					if (rl != 2) printf("    mov %s, edx\n", reg_names[rl]);
 				}
-				if (ext_edx_active) printf("    pop edx\n");
-				if (ext_eax_active) printf("    pop eax\n");
+				if (save_edx) printf("    pop edx\n");
+				if (save_eax) printf("    pop eax\n");
 				free_register(vr);
 				node->int_val = vl;
 			}
+
 			else if (node->op == TOKEN_LESS || node->op == TOKEN_GREATER ||
 				node->op == TOKEN_LESS_EQUAL || node->op == TOKEN_GREATER_EQUAL ||
 				node->op == TOKEN_EQUAL || node->op == TOKEN_NOT_EQUAL) {
@@ -1850,25 +1877,10 @@ void emit_code(ASTNode* node) {
 		}
 		break;
 	}
+
 	case AST_IF: {
 		int l_else = gen_label(), l_end = gen_label();
-		emit_code(node->cond);
-		if (is_double_scalar(node->cond->type)) {
-			int v_cond = allocate_register();
-			int hw_cond = ensure_register_loaded(v_cond);
-			emit_double_load_xmm0(node->cond->int_val);
-			printf("    xorpd xmm1, xmm1\n");
-			printf("    ucomisd xmm0, xmm1\n");
-			printf("    setne %s\n", reg_names_8[hw_cond]);
-			printf("    movzx %s, %s\n", reg_names[hw_cond], reg_names_8[hw_cond]);
-			printf("    cmp %s, 0\n    je $$L%d\n", reg_names[hw_cond], l_else);
-			free_register(v_cond);
-		}
-		else {
-			int hw_cond = ensure_register_loaded(node->cond->int_val);
-			printf("    cmp %s, 0\n    je $$L%d\n", reg_names[hw_cond], l_else);
-			free_register(node->cond->int_val);
-		}
+		emit_cond_branch(node->cond, l_else, 1);
 		emit_code(node->body);
 		free_expr_result(node->body);
 		printf("    jmp $$L%d\n$$L%d:\n", l_end, l_else);
@@ -1879,6 +1891,7 @@ void emit_code(ASTNode* node) {
 		printf("$$L%d:\n", l_end);
 		break;
 	}
+
 	case AST_BLOCK: {
 		ASTNode* s = node->body;
 		while (s) {
@@ -1894,6 +1907,7 @@ void emit_code(ASTNode* node) {
 		}
 		break;
 	}
+
 	case AST_WHILE: {
 		int l_co = gen_label(), l_en = gen_label();
 		loop_stack[loop_stack_top].cond_lbl = l_co;
@@ -1901,10 +1915,7 @@ void emit_code(ASTNode* node) {
 		loop_stack_top++;
 		printf("$$L%d:\n", l_co);
 		reset_register_pool();
-		emit_code(node->cond);
-		int hw_cond = ensure_register_loaded(node->cond->int_val);
-		printf("    cmp %s, 0\n    je $$L%d\n", reg_names[hw_cond], l_en);
-		free_register(node->cond->int_val);
+		emit_cond_branch(node->cond, l_en, 1);
 		emit_code(node->body);
 		printf("    jmp $$L%d\n$$L%d:\n", l_co, l_en);
 		loop_stack_top--;
@@ -1919,10 +1930,7 @@ void emit_code(ASTNode* node) {
 		emit_code(node->body);
 		printf("$$L%d:\n", l_cond);
 		reset_register_pool();
-		emit_code(node->cond);
-		int hw_cond = ensure_register_loaded(node->cond->int_val);
-		printf("    cmp %s, 0\n    jne $$L%d\n", reg_names[hw_cond], l_body);
-		free_register(node->cond->int_val);
+		emit_cond_branch(node->cond, l_body, 0);
 		printf("$$L%d:\n", l_end);
 		loop_stack_top--;
 		break;
@@ -1939,10 +1947,7 @@ void emit_code(ASTNode* node) {
 		printf("$$L%d:\n", l_co);
 		reset_register_pool();
 		if (node->cond) {
-			emit_code(node->cond);
-			int hw_cond = ensure_register_loaded(node->cond->int_val);
-			printf("    cmp %s, 0\n    je $$L%d\n", reg_names[hw_cond], l_en);
-			free_register(node->cond->int_val);
+			emit_cond_branch(node->cond, l_en, 1);
 		}
 		emit_code(node->body);
 		printf("$$L%d:\n", l_st);
@@ -1954,6 +1959,7 @@ void emit_code(ASTNode* node) {
 		loop_stack_top--;
 		break;
 	}
+
 	case AST_BREAK:    printf("    jmp $$L%d\n", loop_stack[loop_stack_top - 1].end_lbl); break;
 	case AST_CONTINUE: {
 		int target_lbl = -1;

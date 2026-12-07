@@ -1840,30 +1840,29 @@ ASTNode* parse_program(void) {
 		char p_name[64];
 		pt = parse_declarator(pt, p_name);
 
-		if (cur_tok.type == TOKEN_LBRACKET) {
-			DataType arr_pt = pt;
-			while (cur_tok.type == TOKEN_LBRACKET) {
-				match(TOKEN_LBRACKET);
-				arr_pt.is_array = 1;
-				if (cur_tok.type == TOKEN_RBRACKET) {
-					arr_pt.dimensions[arr_pt.dim_count++] = 0;
-				}
-				else {
-					arr_pt.dimensions[arr_pt.dim_count++] = parse_array_bound();
-				}
-				match(TOKEN_RBRACKET);
-			}
-			if (arr_pt.dim_count > 1) {
-				for (int d = 0; d < arr_pt.dim_count - 1; d++) {
-					arr_pt.dimensions[d] = arr_pt.dimensions[d + 1];
-				}
-				arr_pt.dim_count--;
+		while (cur_tok.type == TOKEN_LBRACKET) {
+			match(TOKEN_LBRACKET);
+			pt.is_array = 1;
+			if (cur_tok.type == TOKEN_RBRACKET) {
+				pt.dimensions[pt.dim_count++] = 0;
 			}
 			else {
-				arr_pt.is_array = 0;
-				arr_pt.dim_count = 0;
+				pt.dimensions[pt.dim_count++] = parse_array_bound();
 			}
-			pt = make_pointer_to(arr_pt);
+			match(TOKEN_RBRACKET);
+		}
+		if (pt.is_array) {
+			if (pt.dim_count > 1) {
+				for (int d = 0; d < pt.dim_count - 1; d++) {
+					pt.dimensions[d] = pt.dimensions[d + 1];
+				}
+				pt.dim_count--;
+			}
+			else {
+				pt.is_array = 0;
+				pt.dim_count = 0;
+			}
+			pt = make_pointer_to(pt);
 		}
 
 		Symbol* sym = (Symbol*)calloc(1, sizeof(Symbol));
@@ -1956,6 +1955,7 @@ ASTNode* parse_stmt(void) {
 		while (1) {
 			char alias_name[64];
 			DataType full_t = parse_declarator(base_t, alias_name);
+			parse_array_dimensions(&full_t);
 
 			Symbol* sym = (Symbol*)calloc(1, sizeof(Symbol));
 			if (!sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
