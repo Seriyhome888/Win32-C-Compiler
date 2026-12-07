@@ -320,6 +320,80 @@ static int read_logical_line(FILE* src, char* out_buf, int max_len) {
 	return 1;
 }
 
+static int find_param_index(const char* tok, char params[MAX_PARAMS][MAX_NAME_LEN], int count) {
+	for (int p = 0; p < count; p++) {
+		if (strcmp(params[p], tok) == 0) {
+			return p;
+		}
+	}
+	return -1;
+}
+
+// C89 Stringification (#param): trims outer whitespace, collapses internal whitespace,
+// and escapes '"' and '\' inside string/character literals.
+static int stringify_argument(const char* raw_arg, char* out, int max_out, int out_idx) {
+	int start = 0;
+	int end = (int)strlen(raw_arg);
+	while (start < end && isspace((unsigned char)raw_arg[start])) start++;
+	while (end > start && isspace((unsigned char)raw_arg[end - 1])) end--;
+
+	if (out_idx < max_out) out[out_idx++] = '"';
+
+	int in_str = 0;
+	char quote_char = 0;
+	int pending_space = 0;
+
+	for (int i = start; i < end; i++) {
+		char c = raw_arg[i];
+
+		if (!in_str) {
+			if (isspace((unsigned char)c)) {
+				pending_space = 1;
+				continue;
+			}
+			if (pending_space) {
+				if (out_idx < max_out) out[out_idx++] = ' ';
+				pending_space = 0;
+			}
+			if (c == '"' || c == '\'') {
+				in_str = 1;
+				quote_char = c;
+				if (c == '"' && out_idx < max_out) out[out_idx++] = '\\';
+				if (out_idx < max_out) out[out_idx++] = c;
+			}
+			else {
+				if (out_idx < max_out) out[out_idx++] = c;
+			}
+		}
+		else {
+			if (c == '\\' && i + 1 < end) {
+				if (out_idx < max_out) out[out_idx++] = '\\';
+				if (out_idx < max_out) out[out_idx++] = '\\';
+				i++;
+				char next_c = raw_arg[i];
+				if (next_c == '"' || next_c == '\\') {
+					if (out_idx < max_out) out[out_idx++] = '\\';
+				}
+				if (out_idx < max_out) out[out_idx++] = next_c;
+				continue;
+			}
+			if (c == quote_char) {
+				in_str = 0;
+				if (c == '"' && out_idx < max_out) out[out_idx++] = '\\';
+				if (out_idx < max_out) out[out_idx++] = c;
+			}
+			else {
+				if (out_idx < max_out) out[out_idx++] = c;
+			}
+		}
+	}
+
+	if (out_idx < max_out) out[out_idx++] = '"';
+	return out_idx;
+}
+
+void expand_line(const char* input_line, char* output_line);
+
 // ------------------------------------------------------------------------
 // MACRO EXPANSION ENGINE
 // ------------------------------------------------------------------------
@@ -329,7 +403,7 @@ void replace_parameters(const char* rep_body, char params[MAX_PARAMS][MAX_NAME_L
 	int max_out = MAX_LINE_LEN * 2 - 1;
 
 	while (i < len) {
-		// Preserve string ("...") and character ('...') literals verbatim
+		// 1. Preserve string ("...") and character ('...') literals verbatim
 		if (rep_body[i] == '"' || rep_body[i] == '\'') {
 			char quote = rep_body[i];
 			if (out_idx < max_out) output[out_idx++] = rep_body[i++];
@@ -343,6 +417,73 @@ void replace_parameters(const char* rep_body, char params[MAX_PARAMS][MAX_NAME_L
 			continue;
 		}
 
+		// 2. Token Pasting Operator (##)
+		if (rep_body[i] == '#' && i + 1 < len && rep_body[i + 1] == '#') {
+			// Trim trailing whitespace already emitted before '##'
+			while (out_idx > 0 && isspace((unsigned char)output[out_idx - 1])) {
+				out_idx--;
+			}
+			i += 2; // Skip '##'
+			// Skip leading whitespace after '##'
+			while (i < len && isspace((unsigned char)rep_body[i])) {
+				i++;
+			}
+
+			// If the right-hand token is a parameter, substitute its raw argument directly
+			if (i < len && (isalpha((unsigned char)rep_body[i]) || rep_body[i] == '_')) {
+				char rhs_tok[MAX_NAME_LEN] = { 0 };
+				int t_len = 0;
+				while (i < len && (isalnum((unsigned char)rep_body[i]) || rep_body[i] == '_')) {
+					if (t_len < MAX_NAME_LEN - 1) rhs_tok[t_len++] = rep_body[i];
+					i++;
+				}
+				rhs_tok[t_len] = '\0';
+
+				int p_idx = find_param_index(rhs_tok, params, count);
+				if (p_idx != -1) {
+					int arg_len = (int)strlen(args[p_idx]);
+					for (int a = 0; a < arg_len; a++) {
+						if (out_idx < max_out) output[out_idx++] = args[p_idx][a];
+					}
+				}
+				else {
+					for (int t = 0; t < t_len; t++) {
+						if (out_idx < max_out) output[out_idx++] = rhs_tok[t];
+					}
+				}
+			}
+			continue;
+		}
+
+		// 3. Stringification Operator (#param)
+		if (rep_body[i] == '#') {
+			int save_i = i;
+			i++; // Skip '#'
+			while (i < len && isspace((unsigned char)rep_body[i])) {
+				i++;
+			}
+			if (i < len && (isalpha((unsigned char)rep_body[i]) || rep_body[i] == '_')) {
+				char p_tok[MAX_NAME_LEN] = { 0 };
+				int t_len = 0;
+				while (i < len && (isalnum((unsigned char)rep_body[i]) || rep_body[i] == '_')) {
+					if (t_len < MAX_NAME_LEN - 1) p_tok[t_len++] = rep_body[i];
+					i++;
+				}
+				p_tok[t_len] = '\0';
+
+				int p_idx = find_param_index(p_tok, params, count);
+				if (p_idx != -1) {
+					out_idx = stringify_argument(args[p_idx], output, max_out, out_idx);
+					continue;
+				}
+			}
+			// Not a valid #param: restore and emit literal '#'
+			i = save_i;
+			if (out_idx < max_out) output[out_idx++] = rep_body[i++];
+			continue;
+		}
+
+		// 4. Identifiers & Parameter Substitution
 		if (isalpha((unsigned char)rep_body[i]) || rep_body[i] == '_') {
 			char tok[MAX_NAME_LEN] = { 0 };
 			int t_len = 0;
@@ -352,18 +493,26 @@ void replace_parameters(const char* rep_body, char params[MAX_PARAMS][MAX_NAME_L
 			}
 			tok[t_len] = '\0';
 
-			int matched_param_idx = -1;
-			for (int p = 0; p < count; p++) {
-				if (strcmp(params[p], tok) == 0) {
-					matched_param_idx = p;
-					break;
-				}
-			}
-
+			int matched_param_idx = find_param_index(tok, params, count);
 			if (matched_param_idx != -1) {
-				int arg_len = (int)strlen(args[matched_param_idx]);
-				for (int a = 0; a < arg_len; a++) {
-					if (out_idx < max_out) output[out_idx++] = args[matched_param_idx][a];
+				// Look ahead: if immediately followed by '##', paste raw argument without macro-expanding it
+				int look = i;
+				while (look < len && isspace((unsigned char)rep_body[look])) look++;
+				int is_pasted = (look + 1 < len && rep_body[look] == '#' && rep_body[look + 1] == '#');
+
+				if (is_pasted) {
+					int arg_len = (int)strlen(args[matched_param_idx]);
+					for (int a = 0; a < arg_len; a++) {
+						if (out_idx < max_out) output[out_idx++] = args[matched_param_idx][a];
+					}
+				}
+				else {
+					char expanded_arg[MAX_LINE_LEN * 2] = { 0 };
+					expand_line(args[matched_param_idx], expanded_arg);
+					int arg_len = (int)strlen(expanded_arg);
+					for (int a = 0; a < arg_len; a++) {
+						if (out_idx < max_out) output[out_idx++] = expanded_arg[a];
+					}
 				}
 			}
 			else {
@@ -471,8 +620,10 @@ void expand_line(const char* input_line, char* output_line) {
 					}
 				}
 				else {
+					char pasted_replacement[MAX_LINE_LEN * 2] = { 0 };
+					replace_parameters(macro->replacement, NULL, NULL, 0, pasted_replacement);
 					char expanded_replacement[MAX_LINE_LEN * 2] = { 0 };
-					expand_line(macro->replacement, expanded_replacement);
+					expand_line(pasted_replacement, expanded_replacement);
 					int rep_len = (int)strlen(expanded_replacement);
 					for (int r = 0; r < rep_len; r++) output_line[out_idx++] = expanded_replacement[r];
 				}

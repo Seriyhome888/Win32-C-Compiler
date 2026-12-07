@@ -81,6 +81,30 @@ int test_predefined_macros(void) {
     return 0;
 }
 
+#define STR(x) #x
+#define XSTR(x) STR(x)
+#define MAKE_VAR(prefix, num) prefix ## num
+#define CONCAT3(a, b, c) a ## b ## c
+
+int test_stringify_and_paste(void) {
+    // 1. Token pasting (##)
+    int MAKE_VAR(item_, 1) = 40;
+    int CONCAT3(my_, val_, 2) = 2;
+
+    // 2. Stringification (#) and indirect stringification (XSTR)
+    const char* s1 = STR(hello   world); // "hello world"
+    const char* s2 = STR("quoted");          // "\"quoted\""
+    const char* s3 = XSTR(API_VERSION);      // "200"
+
+    if (item_1 + my_val_2 == 42 &&
+        s1[0] == 'h' && s1[5] == ' ' && s1[6] == 'w' && s1[11] == '\0' &&
+        s2[0] == '"' && s2[1] == 'q' &&
+        s3[0] == '2' && s3[1] == '0' && s3[2] == '0' && s3[3] == '\0') {
+        return 1;
+    }
+    return 0;
+}
+
 int test_pipeline() {
     int local_buffer;
     int check_limit;
@@ -109,6 +133,10 @@ int test_pipeline() {
 
     if (!test_predefined_macros()) {
         return 4;
+    }
+
+    if (!test_stringify_and_paste()) {
+        return 5;
     }
 
     printf("local_buffer=%d\r\n", local_buffer);
