@@ -100,6 +100,12 @@ int test_stringify_and_paste(void) {
         s1[0] == 'h' && s1[5] == ' ' && s1[6] == 'w' && s1[11] == '\0' &&
         s2[0] == '"' && s2[1] == 'q' &&
         s3[0] == '2' && s3[1] == '0' && s3[2] == '0' && s3[3] == '\0') {
+
+        printf("item_1 + my_val_2=%d\r\n", item_1 + my_val_2);
+        printf("s1='%s'\r\n", s1);
+        printf("s2='%s'\r\n", s2);
+        printf("s3='%s'\r\n", s3);
+
         return 1;
     }
     return 0;
