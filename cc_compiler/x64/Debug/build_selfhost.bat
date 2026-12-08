@@ -6,7 +6,7 @@ set INC=-I..\..\..\include -I..\..\.. -I.\include -I.
 set MASM_BIN=C:\masm32\bin
 set PATH=%MASM_BIN%;%PATH%
 
-set SOURCES=..\..\..\main.c ..\..\..\emit.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
+set SOURCES=..\..\..\main.c ..\..\..\emit.c ..\..\..\pe_linker.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
 
 echo === STAGE 1: Compiling compiler with %STAGE0% -^> cc1.exe ===
 set OBJS1=

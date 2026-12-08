@@ -160,4 +160,7 @@ void emit_global_variables(void);
 
 DataType make_pointer_to(DataType target);
 
+void reset_codegen_state(void);
+void reset_compiler_state(void);
+
 #endif

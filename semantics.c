@@ -97,3 +97,9 @@ int resolve_member_offset(ASTNode* node, int* total_offset, DataType* out_type) 
 int align_to(int value, int alignment) {
 	return (value + alignment - 1) & ~(alignment - 1);
 }
+
+void reset_compiler_state(void) {
+	sym_table = NULL;
+	struct_table = NULL;
+	reset_codegen_state();
+}

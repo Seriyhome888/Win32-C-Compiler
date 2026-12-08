@@ -404,11 +404,18 @@ HwReg ensure_register_loaded(int v) {
 	reg_map[(int)hw] = 1;
 	return hw;
 }
+
 static int label_id = 0;
 int gen_label(void) { return label_id++; }
 typedef struct { int cond_lbl; int end_lbl; } LoopFrame;
 static LoopFrame loop_stack[32];
 static int loop_stack_top = 0;
+
+void reset_codegen_state(void) {
+	literal_pool_count = 0;
+	label_id = 0;
+}
+
 static int get_array_element_size(DataType type) {
 	if (type.kind == TYPE_POINTER || type.base_type != NULL) {
 		return 4;

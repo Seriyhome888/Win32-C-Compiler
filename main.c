@@ -3,12 +3,15 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <io.h>
 #include "cc.h"
 #include "emit.h"
+#include "pe_linker.h"
 
 #define MAX_LINE 256
+#define MAX_INPUT_FILES 64
 
 int is_codegen_phase = 0;
 
@@ -16,57 +19,98 @@ extern Token cur_tok;
 void optimize_and_emit(FILE* out_file, const char* raw_line);
 void flush_peephole(FILE* out_file);
 
-// External entry points from preprocessor.c
 extern int run_preprocessor(const char* input_filename, const char* output_filename);
 extern void add_include_dir(const char* dir);
 
-static int ends_with_obj(const char* path) {
+static int ends_with_ext(const char* path, const char* ext4) {
 	if (!path) return 0;
 	size_t len = strlen(path);
 	if (len < 4) return 0;
 	const char* ext = path + len - 4;
-	return ((ext[0] == '.') &&
-		(ext[1] == 'o' || ext[1] == 'O') &&
-		(ext[2] == 'b' || ext[2] == 'B') &&
-		(ext[3] == 'j' || ext[3] == 'J'));
+	for (int i = 0; i < 4; i++) {
+		char c1 = ext[i];
+		char c2 = ext4[i];
+		if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+		if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+		if (c1 != c2) return 0;
+	}
+	return 1;
 }
 
-static void make_default_obj_name(const char* input_file, char* out_buf, size_t max_len) {
-	strncpy(out_buf, input_file, max_len - 5);
-	out_buf[max_len - 5] = '\0';
+static void replace_extension(const char* input_file, const char* new_ext, char* out_buf, size_t max_len) {
+	strncpy(out_buf, input_file, max_len - 8);
+	out_buf[max_len - 8] = '\0';
 	char* dot = strrchr(out_buf, '.');
 	char* slash = strrchr(out_buf, '/');
 	char* bslash = strrchr(out_buf, '\\');
 	if (dot && (!slash || dot > slash) && (!bslash || dot > bslash)) {
-		strcpy(dot, ".obj");
+		strcpy(dot, new_ext);
 	}
 	else {
-		strcat(out_buf, ".obj");
+		strcat(out_buf, new_ext);
 	}
+}
+
+static int compile_single_unit_to_obj_buffer(const char* input_file) {
+	const char* staging_file = "cc_preprocessed_source.i";
+
+	reset_compiler_state();
+
+	if (!run_preprocessor(input_file, staging_file)) {
+		fprintf(stderr, "Fatal Error: Macro preprocessing failed on %s.\n", input_file);
+		return 0;
+	}
+
+	FILE* f = fopen(staging_file, "rb");
+	if (!f) {
+		fprintf(stderr, "Error: Could not open preprocessed staging source stream.\n");
+		return 0;
+	}
+
+	emit_init(EMIT_MODE_OBJ);
+	emit_begin_module();
+
+	is_codegen_phase = 0;
+	init_lexer(f);
+	cur_tok = next_token();
+
+	while (cur_tok.type != TOKEN_EOF) {
+		ASTNode* ast = parse_program();
+
+		is_codegen_phase = 1;
+		emit_code(ast);
+		is_codegen_phase = 0;
+
+		void clear_local_symbols(void);
+		clear_local_symbols();
+	}
+
+	emit_external_declarations();
+	emit_global_variables();
+	void flush_global_data_segment(void);
+	flush_global_data_segment();
+
+	fclose(f);
+	remove(staging_file);
+	return 1;
 }
 
 int main(int argc, char* argv[]) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 
-	// Parse CLI arguments: [-I<dir>] [-c] [-S] [-o <out>] <source.c> [output_file]
-	const char* input_file = NULL;
+	const char* input_files[MAX_INPUT_FILES];
+	int input_count = 0;
 	const char* output_file = NULL;
 	int force_obj = 0;
 	int force_asm = 0;
+	int force_exe = 0;
 
 	for (int i = 1; i < argc; i++) {
 		if (strncmp(argv[i], "-I", 2) == 0) {
-			if (argv[i][2] != '\0') {
-				add_include_dir(argv[i] + 2);
-			}
-			else if (i + 1 < argc) {
-				add_include_dir(argv[++i]);
-			}
-			else {
-				fprintf(stderr, "Error: Missing directory path after -I option.\n");
-				return 1;
-			}
+			if (argv[i][2] != '\0') add_include_dir(argv[i] + 2);
+			else if (i + 1 < argc) add_include_dir(argv[++i]);
+			else { fprintf(stderr, "Error: Missing directory path after -I.\n"); return 1; }
 		}
 		else if (strcmp(argv[i], "-c") == 0) {
 			force_obj = 1;
@@ -75,42 +119,79 @@ int main(int argc, char* argv[]) {
 			force_asm = 1;
 		}
 		else if (strcmp(argv[i], "-o") == 0) {
-			if (i + 1 < argc) {
-				output_file = argv[++i];
+			if (i + 1 < argc) output_file = argv[++i];
+			else { fprintf(stderr, "Error: Missing filename after -o.\n"); return 1; }
+		}
+		else if (input_count < MAX_INPUT_FILES) {
+			// Backward compatibility: `cc_compiler input.c output.asm`
+			if (input_count == 1 && !output_file && !force_obj && !force_asm &&
+				(ends_with_ext(argv[i], ".asm") || ends_with_ext(argv[i], ".obj") || ends_with_ext(argv[i], ".exe"))) {
+				output_file = argv[i];
 			}
 			else {
-				fprintf(stderr, "Error: Missing filename after -o option.\n");
-				return 1;
+				input_files[input_count++] = argv[i];
 			}
 		}
-		else if (!input_file) {
-			input_file = argv[i];
-		}
-		else if (!output_file) {
-			output_file = argv[i];
-		}
 		else {
-			fprintf(stderr, "Usage: cc_compiler [-I<dir>] [-c|-S] [-o <out>] <source.c> [output]\n");
+			fprintf(stderr, "Error: Too many input files.\n");
 			return 1;
 		}
 	}
 
-	if (!input_file) {
-		fprintf(stderr, "Usage: cc_compiler [-I<dir>] [-c|-S] [-o <out>] <source.c> [output]\n");
+	if (input_count == 0) {
+		fprintf(stderr, "Usage: cc_compiler [-I<dir>] [-c|-S] [-o <out>] <source1.c> [source2.c ...]\n");
 		return 1;
 	}
 
-	int use_obj_mode = 0;
-	char default_obj_path[260];
-	if (force_obj || (!force_asm && ends_with_obj(output_file))) {
-		use_obj_mode = 1;
-		if (!output_file) {
-			make_default_obj_name(input_file, default_obj_path, sizeof(default_obj_path));
-			output_file = default_obj_path;
-		}
+	// Determine output mode: OBJ, ASM, or standalone EXE
+	if (!force_obj && !force_asm) {
+		if (ends_with_ext(output_file, ".obj")) force_obj = 1;
+		else if (ends_with_ext(output_file, ".asm")) force_asm = 1;
+		else force_exe = 1;
 	}
 
-	// --- PHASE 1: STANDALONE COHESIVE MACRO PREPROCESSOR PASS ---
+	// --- MODE 1: STANDALONE WIN32 PE (.EXE) COMPILATION & LINKING ---
+	if (force_exe) {
+		char default_exe_path[260];
+		if (!output_file) {
+			replace_extension(input_files[0], ".exe", default_exe_path, sizeof(default_exe_path));
+			output_file = default_exe_path;
+		}
+
+		PeObjModule* modules = (PeObjModule*)calloc((size_t)input_count, sizeof(PeObjModule));
+		if (!modules) { fprintf(stderr, "Error: Out of memory.\n"); return 1; }
+
+		for (int i = 0; i < input_count; i++) {
+			if (!compile_single_unit_to_obj_buffer(input_files[i])) {
+				return 1;
+			}
+			emit_capture_obj_module(&modules[i]);
+		}
+
+		if (!pe_link_modules(modules, input_count, output_file)) {
+			fprintf(stderr, "Fatal Error: Direct PE linking failed.\n");
+			return 1;
+		}
+		return 0;
+	}
+
+	// --- MODE 2: DIRECT COFF (.OBJ) EMISSION ---
+	if (force_obj) {
+		char default_obj_path[260];
+		if (!output_file) {
+			replace_extension(input_files[0], ".obj", default_obj_path, sizeof(default_obj_path));
+			output_file = default_obj_path;
+		}
+		if (!compile_single_unit_to_obj_buffer(input_files[0])) {
+			return 1;
+		}
+		emit_set_obj_output(output_file);
+		emit_end_module();
+		return 0;
+	}
+
+	// --- MODE 3: MASM ASSEMBLY (.ASM) + PEEPHOLE OPTIMIZER ---
+	const char* input_file = input_files[0];
 	const char* staging_file = "cc_preprocessed_source.i";
 
 	if (!run_preprocessor(input_file, staging_file)) {
@@ -124,40 +205,6 @@ int main(int argc, char* argv[]) {
 		return 1;
 	}
 
-	// --- OBJ OUTPUT PIPELINE (DIRECT COFF .OBJ EMISSION) ---
-	if (use_obj_mode) {
-		emit_init(EMIT_MODE_OBJ);
-		emit_set_obj_output(output_file);
-		emit_begin_module();
-
-		is_codegen_phase = 0;
-		init_lexer(f);
-		cur_tok = next_token();
-
-		while (cur_tok.type != TOKEN_EOF) {
-			ASTNode* ast = parse_program();
-
-			is_codegen_phase = 1;
-			emit_code(ast);
-			is_codegen_phase = 0;
-
-			void clear_local_symbols(void);
-			clear_local_symbols();
-		}
-
-		emit_external_declarations();
-		emit_global_variables();
-		void flush_global_data_segment(void);
-		flush_global_data_segment();
-
-		emit_end_module();
-
-		fclose(f);
-		remove(staging_file);
-		return 0;
-	}
-
-	// --- ASM OUTPUT PIPELINE (MASM TEXT + TWO-PASS PEEPHOLE OPTIMIZER) ---
 	FILE* final_output = stdout;
 	if (output_file != NULL) {
 		final_output = fopen(output_file, "w");

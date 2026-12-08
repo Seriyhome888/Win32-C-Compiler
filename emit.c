@@ -408,6 +408,52 @@ static void write_coff_object_file(void) {
 	fclose(f);
 	free(str_tab.data);
 }
+
+void emit_capture_obj_module(PeObjModule* out_mod) {
+	memset(out_mod, 0, sizeof(PeObjModule));
+
+	if (text_buf.size > 0) {
+		out_mod->text_data = (unsigned char*)malloc((size_t)text_buf.size);
+		memcpy(out_mod->text_data, text_buf.data, (size_t)text_buf.size);
+		out_mod->text_size = text_buf.size;
+	}
+	if (data_buf.size > 0) {
+		out_mod->data_data = (unsigned char*)malloc((size_t)data_buf.size);
+		memcpy(out_mod->data_data, data_buf.data, (size_t)data_buf.size);
+		out_mod->data_size = data_buf.size;
+	}
+	if (text_reloc_count > 0) {
+		out_mod->text_relocs = (PeObjReloc*)malloc(sizeof(PeObjReloc) * (size_t)text_reloc_count);
+		for (int i = 0; i < text_reloc_count; i++) {
+			out_mod->text_relocs[i].virtual_addr = text_relocs[i].virtual_addr;
+			out_mod->text_relocs[i].sym_index = text_relocs[i].sym_index;
+			out_mod->text_relocs[i].type = text_relocs[i].type;
+		}
+		out_mod->text_reloc_count = text_reloc_count;
+	}
+	if (data_reloc_count > 0) {
+		out_mod->data_relocs = (PeObjReloc*)malloc(sizeof(PeObjReloc) * (size_t)data_reloc_count);
+		for (int i = 0; i < data_reloc_count; i++) {
+			out_mod->data_relocs[i].virtual_addr = data_relocs[i].virtual_addr;
+			out_mod->data_relocs[i].sym_index = data_relocs[i].sym_index;
+			out_mod->data_relocs[i].type = data_relocs[i].type;
+		}
+		out_mod->data_reloc_count = data_reloc_count;
+	}
+	if (coff_sym_count > 0) {
+		out_mod->syms = (PeObjSym*)malloc(sizeof(PeObjSym) * (size_t)coff_sym_count);
+		for (int i = 0; i < coff_sym_count; i++) {
+			strcpy(out_mod->syms[i].name, coff_syms[i].name);
+			out_mod->syms[i].value = coff_syms[i].value;
+			out_mod->syms[i].section_num = coff_syms[i].section_num;
+			out_mod->syms[i].type = coff_syms[i].type;
+			out_mod->syms[i].storage_class = coff_syms[i].storage_class;
+			out_mod->syms[i].is_c_symbol = coff_syms[i].is_c_symbol;
+		}
+		out_mod->sym_count = coff_sym_count;
+	}
+}
+
 // ============================================================================
 // PUBLIC DUAL-MODE EMISSION API
 // ============================================================================

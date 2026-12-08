@@ -7,6 +7,7 @@
 #endif
 
 #include <stdio.h>
+#include "pe_linker.h"
 
 typedef enum {
 	EMIT_MODE_ASM,
@@ -54,6 +55,8 @@ void emit_set_obj_output(const char* filename);
 void emit_begin_module(void);
 void emit_end_module(void);
 void emit_begin_func(const char* name, int is_static, int total_frame, int probe_lbl, int done_lbl);
+void emit_set_obj_output(const char* filename);
+void emit_capture_obj_module(PeObjModule* out_mod);
 void emit_end_func(const char* name);
 void emit_label(int label_id);
 void emit_comment(const char* text);

@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 set STAGE0=cc_compiler.exe
 set INC=-I..\..\..\include -I..\..\.. -I.\include -I.
 
-set SOURCES=..\..\..\main.c ..\..\..\emit.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
+set SOURCES=..\..\..\main.c ..\..\..\emit.c ..\..\..\pe_linker.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
 
 echo === STAGE 1 (DIRECT OBJ - NO MASM): %STAGE0% -^> cc_obj1.exe ===
 set OBJS1=
