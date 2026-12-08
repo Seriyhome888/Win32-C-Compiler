@@ -2,11 +2,11 @@
 setlocal enabledelayedexpansion
 
 set STAGE0=cc_compiler.exe
-set INC=-I.\include -I.
+set INC=-I..\..\..\include -I..\..\.. -I.\include -I.
 set MASM_BIN=C:\masm32\bin
 set PATH=%MASM_BIN%;%PATH%
 
-set SOURCES=..\..\..\main.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
+set SOURCES=..\..\..\main.c ..\..\..\emit.c ..\..\..\lexer.c ..\..\..\parser.c ..\..\..\semantics.c ..\..\..\codegen.c ..\..\..\peephole.c ..\..\..\preprocessor.c
 
 echo === STAGE 1: Compiling compiler with %STAGE0% -^> cc1.exe ===
 set OBJS1=
@@ -25,7 +25,7 @@ for %%F in (%SOURCES%) do (
     )
     set OBJS1=!OBJS1! "!BASE!_s1.obj"
 )
-link.exe /nologo /subsystem:console !OBJS1! msvcrt.lib legacy_stdio_definitions.lib kernel32.lib /out:cc1.exe
+link.exe /nologo /subsystem:console /STACK:8388608 !OBJS1! msvcrt.lib legacy_stdio_definitions.lib kernel32.lib /out:cc1.exe
 if !errorlevel! neq 0 (
     echo [ERROR] Linker failed building cc1.exe
     exit /b 1
@@ -48,7 +48,7 @@ for %%F in (%SOURCES%) do (
     )
     set OBJS2=!OBJS2! "!BASE!_s2.obj"
 )
-link.exe /nologo /subsystem:console !OBJS2! msvcrt.lib legacy_stdio_definitions.lib kernel32.lib /out:cc2.exe
+link.exe /nologo /subsystem:console /STACK:8388608 !OBJS2! msvcrt.lib legacy_stdio_definitions.lib kernel32.lib /out:cc2.exe
 if !errorlevel! neq 0 (
     echo [ERROR] Linker failed building cc2.exe
     exit /b 1

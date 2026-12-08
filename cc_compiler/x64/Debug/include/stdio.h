@@ -44,4 +44,7 @@ void rewind(FILE* stream);
 int remove(const char* filename);
 int setvbuf(FILE* stream, char* buffer, int mode, size_t size);
 int _fileno(FILE* stream);
+size_t fread(void* ptr, size_t size, size_t count, FILE* stream);
+size_t fwrite(const void* ptr, size_t size, size_t count, FILE* stream);
+
 #endif

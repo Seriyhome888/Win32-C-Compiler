@@ -1175,7 +1175,8 @@ void process_file_stream(FILE* src, FILE* out, const char* current_dir, const ch
 			// 7. #endif
 			if (strcmp(directive, "endif") == 0) {
 				if (if_stack_top == 0) {
-					fprintf(stderr, "Preprocessor Error: Unmatched #endif.\n");
+					fprintf(stderr, "Preprocessor Error: Unmatched #endif in %s at line %d.\n",
+						active_file, active_line);
 					exit(1);
 				}
 				if_stack_top--;
