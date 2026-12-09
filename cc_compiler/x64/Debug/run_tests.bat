@@ -12,7 +12,12 @@ if /i "%~1"=="cc1" (
     set CC=cc1.exe
 ) else if /i "%~1"=="cc2" ( 
     set CC=cc2.exe
+) else if /i "%~1"=="standalone1" ( 
+    set CC=cc_standalone1.exe
+) else if /i "%~1"=="standalone2" ( 
+    set CC=cc_standalone2.exe
 )
+
 echo Using compiler: %CC%
 
 :: Add MASM32 to PATH if installed in C:\masm32 and ml.exe is not already in PATH

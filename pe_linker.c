@@ -1,6 +1,7 @@
 #include "pe_linker.h"
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #define PE_IMAGE_BASE          0x00400000u
 #define PE_SECTION_ALIGNMENT   0x00001000u
@@ -11,6 +12,9 @@
 
 #define SYM_CLASS_EXTERNAL     2
 #define SYM_CLASS_STATIC       3
+
+#define MAX_LINK_LIBS          64
+#define MAX_LIB_DIRS           32
 
 typedef struct {
 	unsigned char* data;
@@ -23,15 +27,29 @@ typedef struct {
 	int defined;           // 1 = defined in .text or .data, 0 = DLL import
 	int section;           // 1 = .text, 2 = .data
 	unsigned int offset;   // Offset within merged .text or .data
-	int import_index;      // Index in import_syms if defined == 0
+	int import_index;      // Index in g_imports if defined == 0
 } GlobalSym;
 
 typedef struct {
-	char dll_name[32];     // "msvcrt.dll" or "kernel32.dll"
-	char func_name[64];    // Unmangled DLL export name (e.g., "printf", "ExitProcess")
-	int thunk_text_offset; // Offset in merged .text of 6-byte `jmp dword ptr [IAT]`
+	char dll_name[64];     // e.g., "msvcrt.dll", "kernel32.dll", "user32.dll"
+	char func_name[64];    // C symbol name (e.g., "printf", "MessageBoxA")
+	int thunk_text_offset; // Offset in merged .text of thunk
 	int iat_rva;           // Filled when building .idata
 } ImportEntry;
+
+typedef struct {
+	char dll_name[64];
+	char* name_pool;       // Flat NUL-separated export strings
+	int* name_offsets;     // Sorted array of offsets into name_pool
+	int export_count;
+	int loaded;
+} DllLibrary;
+
+static DllLibrary g_libs[MAX_LINK_LIBS];
+static int g_lib_count = 0;
+
+static char g_lib_dirs[MAX_LIB_DIRS][260];
+static int g_lib_dir_count = 0;
 
 static void pe_buf_u8(PeBuf* b, unsigned char v) {
 	if (b->size >= b->cap) {
@@ -77,8 +95,177 @@ static unsigned int pe_read_u32(const unsigned char* buf, int offset) {
 		(((unsigned int)buf[offset + 3]) << 24);
 }
 
+static unsigned short pe_read_u16(const unsigned char* buf, int offset) {
+	return (unsigned short)(((unsigned int)buf[offset + 0]) |
+		(((unsigned int)buf[offset + 1]) << 8));
+}
+
 static unsigned int align_up_u32(unsigned int val, unsigned int align) {
 	return (val + align - 1u) & ~(align - 1u);
+}
+
+static void normalize_dll_name(const char* in_name, char* out_name, size_t max_len) {
+	size_t i = 0;
+	while (in_name[i] != '\0' && i < max_len - 5) {
+		out_name[i] = (char)tolower((unsigned char)in_name[i]);
+		i++;
+	}
+	out_name[i] = '\0';
+	if (i < 4 || strcmp(out_name + i - 4, ".dll") != 0) {
+		strcat(out_name, ".dll");
+	}
+}
+
+void pe_add_lib_dir(const char* dir_path) {
+	if (!dir_path || dir_path[0] == '\0' || g_lib_dir_count >= MAX_LIB_DIRS) return;
+	strncpy(g_lib_dirs[g_lib_dir_count], dir_path, 259);
+	g_lib_dirs[g_lib_dir_count][259] = '\0';
+	g_lib_dir_count++;
+}
+
+void pe_add_library(const char* lib_name) {
+	if (!lib_name || lib_name[0] == '\0') return;
+	char norm[64];
+	normalize_dll_name(lib_name, norm, sizeof(norm));
+	for (int i = 0; i < g_lib_count; i++) {
+		if (strcmp(g_libs[i].dll_name, norm) == 0) return;
+	}
+	if (g_lib_count >= MAX_LINK_LIBS) {
+		fprintf(stderr, "PE Linker Error: Too many external libraries (max %d).\n", MAX_LINK_LIBS);
+		exit(1);
+	}
+	memset(&g_libs[g_lib_count], 0, sizeof(DllLibrary));
+	strcpy(g_libs[g_lib_count].dll_name, norm);
+	g_lib_count++;
+}
+
+static FILE* open_dll_file(const char* dll_name) {
+	FILE* f = fopen(dll_name, "rb");
+	if (f) return f;
+
+	char path[260];
+	for (int i = 0; i < g_lib_dir_count; i++) {
+		snprintf(path, sizeof(path), "%s\\%s", g_lib_dirs[i], dll_name);
+		f = fopen(path, "rb");
+		if (f) return f;
+	}
+
+	snprintf(path, sizeof(path), "C:\\Windows\\SysWOW64\\%s", dll_name);
+	f = fopen(path, "rb");
+	if (f) return f;
+
+	snprintf(path, sizeof(path), "C:\\Windows\\System32\\%s", dll_name);
+	f = fopen(path, "rb");
+	return f;
+}
+
+static unsigned int rva_to_file_offset(const unsigned char* img, int file_size, unsigned int rva) {
+	if (file_size < 0x40) return 0;
+	unsigned int pe_off = pe_read_u32(img, 0x3C);
+	if (pe_off + 24u > (unsigned int)file_size) return 0;
+	unsigned short num_sections = pe_read_u16(img, (int)(pe_off + 6));
+	unsigned short opt_hdr_size = pe_read_u16(img, (int)(pe_off + 20));
+	unsigned int sec_table_off = pe_off + 24u + (unsigned int)opt_hdr_size;
+
+	for (unsigned short i = 0; i < num_sections; i++) {
+		unsigned int sh = sec_table_off + (unsigned int)i * 40u;
+		if (sh + 40u > (unsigned int)file_size) break;
+		unsigned int vsize = pe_read_u32(img, (int)(sh + 8));
+		unsigned int vaddr = pe_read_u32(img, (int)(sh + 12));
+		unsigned int rsize = pe_read_u32(img, (int)(sh + 16));
+		unsigned int rptr = pe_read_u32(img, (int)(sh + 20));
+		unsigned int span = (vsize > rsize) ? vsize : rsize;
+		if (rva >= vaddr && rva < vaddr + span) {
+			return rptr + (rva - vaddr);
+		}
+	}
+	return 0;
+}
+
+static void load_dll_exports(DllLibrary* lib) {
+	if (lib->loaded) return;
+	lib->loaded = 1;
+
+	FILE* f = open_dll_file(lib->dll_name);
+	if (!f) {
+		fprintf(stderr, "PE Linker Warning: Could not locate '%s' to inspect exports.\n", lib->dll_name);
+		return;
+	}
+	fseek(f, 0, SEEK_END);
+	long fsize = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (fsize <= 0 || fsize > 64 * 1024 * 1024) {
+		fclose(f);
+		return;
+	}
+	unsigned char* img = (unsigned char*)malloc((size_t)fsize);
+	if (!img) { fclose(f); return; }
+	if (fread(img, 1, (size_t)fsize, f) != (size_t)fsize) {
+		free(img);
+		fclose(f);
+		return;
+	}
+	fclose(f);
+
+	int file_size = (int)fsize;
+	if (file_size < 0x40 || pe_read_u16(img, 0) != 0x5A4Du) { free(img); return; }
+	unsigned int pe_off = pe_read_u32(img, 0x3C);
+	if (pe_off + 24u + 96u > (unsigned int)file_size) { free(img); return; }
+	if (pe_read_u32(img, (int)pe_off) != 0x00004550u) { free(img); return; }
+
+	unsigned short magic = pe_read_u16(img, (int)(pe_off + 24));
+	unsigned int data_dir_off = (magic == 0x020Bu) ? (pe_off + 24u + 112u) : (pe_off + 24u + 96u);
+	if (data_dir_off + 8u > (unsigned int)file_size) { free(img); return; }
+
+	unsigned int exp_rva = pe_read_u32(img, (int)data_dir_off);
+	unsigned int exp_size = pe_read_u32(img, (int)(data_dir_off + 4));
+	if (exp_rva == 0 || exp_size == 0) { free(img); return; }
+
+	unsigned int exp_off = rva_to_file_offset(img, file_size, exp_rva);
+	if (exp_off == 0 || exp_off + 40u > (unsigned int)file_size) { free(img); return; }
+
+	unsigned int num_names = pe_read_u32(img, (int)(exp_off + 24));
+	unsigned int names_rva = pe_read_u32(img, (int)(exp_off + 32));
+	unsigned int names_off = rva_to_file_offset(img, file_size, names_rva);
+	if (names_off == 0 || num_names == 0) { free(img); return; }
+
+	lib->name_offsets = (int*)calloc((size_t)num_names, sizeof(int));
+	PeBuf pool = { 0 };
+	int count = 0;
+
+	for (unsigned int i = 0; i < num_names; i++) {
+		if (names_off + (i + 1u) * 4u > (unsigned int)file_size) break;
+		unsigned int name_rva = pe_read_u32(img, (int)(names_off + i * 4u));
+		unsigned int name_off = rva_to_file_offset(img, file_size, name_rva);
+		if (name_off == 0 || name_off >= (unsigned int)file_size) continue;
+
+		const char* s = (const char*)(img + name_off);
+		size_t max_avail = (size_t)file_size - (size_t)name_off;
+		size_t slen = 0;
+		while (slen < max_avail && s[slen] != '\0') slen++;
+		if (slen == 0 || slen >= max_avail) continue;
+
+		lib->name_offsets[count++] = pool.size;
+		pe_buf_bytes(&pool, s, (int)(slen + 1));
+	}
+
+	lib->name_pool = (char*)pool.data;
+	lib->export_count = count;
+	free(img);
+}
+
+static int dll_has_export(DllLibrary* lib, const char* symbol_name) {
+	load_dll_exports(lib);
+	int lo = 0, hi = lib->export_count - 1;
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+		const char* exp_str = lib->name_pool + lib->name_offsets[mid];
+		int cmp = strcmp(exp_str, symbol_name);
+		if (cmp == 0) return 1;
+		if (cmp < 0) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return 0;
 }
 
 static GlobalSym* g_syms = NULL;
@@ -126,16 +313,6 @@ static int add_or_get_import(const char* dll_name, const char* func_name) {
 	g_imports[idx].thunk_text_offset = -1;
 	return idx;
 }
-
-static const char* classify_win32_dll(const char* c_func_name) {
-	if (strcmp(c_func_name, "ExitProcess") == 0 ||
-		strcmp(c_func_name, "GetCommandLineA") == 0 ||
-		strcmp(c_func_name, "GetStdHandle") == 0) {
-		return "kernel32.dll";
-	}
-	return "msvcrt.dll";
-}
-
 static const char* map_dll_export_name(const char* c_func_name) {
 	if (strcmp(c_func_name, "snprintf") == 0) {
 		return "_snprintf";
@@ -145,21 +322,28 @@ static const char* map_dll_export_name(const char* c_func_name) {
 	}
 	return c_func_name;
 }
-
+static const char* resolve_symbol_dll(const char* c_func_name) {
+	const char* export_name = map_dll_export_name(c_func_name);
+	for (int i = 0; i < g_lib_count; i++) {
+		if (dll_has_export(&g_libs[i], export_name)) {
+			return g_libs[i].dll_name;
+		}
+	}
+	return NULL;
+}
 int pe_link_modules(PeObjModule* modules, int module_count, const char* output_exe_path) {
 	g_sym_count = 0;
 	g_import_count = 0;
-
+	// Ensure baseline Win32 CRT and OS libraries are always available
+	pe_add_library("kernel32.dll");
+	pe_add_library("msvcrt.dll");
 	PeBuf merged_text = { 0 };
 	PeBuf merged_data = { 0 };
-
 	int* mod_text_base = (int*)calloc((size_t)module_count, sizeof(int));
 	int* mod_data_base = (int*)calloc((size_t)module_count, sizeof(int));
-
 	// 1. Reserve 80 bytes at start of .text for _mainCRTStartup entry stub
 	int crt_entry_offset = 0;
 	for (int i = 0; i < 80; i++) pe_buf_u8(&merged_text, 0x90);
-
 	// 2. Merge .text and .data sections across all modules
 	for (int m = 0; m < module_count; m++) {
 		while ((merged_text.size % 16) != 0) pe_buf_u8(&merged_text, 0x90);
@@ -167,14 +351,12 @@ int pe_link_modules(PeObjModule* modules, int module_count, const char* output_e
 		if (modules[m].text_size > 0) {
 			pe_buf_bytes(&merged_text, modules[m].text_data, modules[m].text_size);
 		}
-
 		while ((merged_data.size % 4) != 0) pe_buf_u8(&merged_data, 0x00);
 		mod_data_base[m] = merged_data.size;
 		if (modules[m].data_size > 0) {
 			pe_buf_bytes(&merged_data, modules[m].data_data, modules[m].data_size);
 		}
 	}
-
 	// 3. Register all defined external (PUBLIC) symbols across modules
 	for (int m = 0; m < module_count; m++) {
 		for (int s = 0; s < modules[m].sym_count; s++) {
@@ -192,40 +374,39 @@ int pe_link_modules(PeObjModule* modules, int module_count, const char* output_e
 			}
 		}
 	}
-
 	// Verify 'main' exists
 	int main_sym_idx = find_global_sym("main");
 	if (main_sym_idx == -1 || !g_syms[main_sym_idx].defined) {
 		fprintf(stderr, "PE Linker Error: Unresolved entry point 'main'.\n");
 		return 0;
 	}
-
 	// 4. Register mandatory CRT startup imports (__set_app_type, __getmainargs, ExitProcess)
 	int imp_setapptype = add_or_get_import("msvcrt.dll", "__set_app_type");
 	int imp_getmainargs = add_or_get_import("msvcrt.dll", "__getmainargs");
 	int imp_exit = add_or_get_import("kernel32.dll", "ExitProcess");
-
-	// 5. Discover all unresolved external symbols and create DLL import entries
+	// 5. Discover all unresolved external symbols and match against registered DLLs
 	for (int m = 0; m < module_count; m++) {
 		for (int s = 0; s < modules[m].sym_count; s++) {
 			PeObjSym* sym = &modules[m].syms[s];
 			if (sym->section_num == 0) {
 				int gidx = add_or_get_global_sym(sym->name);
 				if (!g_syms[gidx].defined && g_syms[gidx].import_index == -1) {
-					const char* dll = classify_win32_dll(sym->name);
+					const char* dll = resolve_symbol_dll(sym->name);
+					if (!dll) {
+						fprintf(stderr, "PE Linker Error: Unresolved external symbol '%s'.\n", sym->name);
+						return 0;
+					}
 					g_syms[gidx].import_index = add_or_get_import(dll, sym->name);
 				}
 			}
 		}
 	}
-
 	// 6. Emit thunks in .text for every imported function
 	while ((merged_text.size % 4) != 0) pe_buf_u8(&merged_text, 0x90);
 	for (int i = 0; i < g_import_count; i++) {
 		g_imports[i].thunk_text_offset = merged_text.size;
 		if (strcmp(g_imports[i].func_name, "__acrt_iob_func") == 0) {
-			// Adapter: call dword ptr [IAT] (__iob_func); mov ecx, [esp+4]; shl ecx, 5; add eax, ecx; ret
-			pe_buf_u8(&merged_text, 0xFF); pe_buf_u8(&merged_text, 0x15); pe_buf_u32(&merged_text, 0); // +2: IAT VA
+			pe_buf_u8(&merged_text, 0xFF); pe_buf_u8(&merged_text, 0x15); pe_buf_u32(&merged_text, 0);
 			pe_buf_u8(&merged_text, 0x8B); pe_buf_u8(&merged_text, 0x4C); pe_buf_u8(&merged_text, 0x24); pe_buf_u8(&merged_text, 0x04);
 			pe_buf_u8(&merged_text, 0xC1); pe_buf_u8(&merged_text, 0xE1); pe_buf_u8(&merged_text, 0x05);
 			pe_buf_u8(&merged_text, 0x01); pe_buf_u8(&merged_text, 0xC8);
@@ -234,171 +415,118 @@ int pe_link_modules(PeObjModule* modules, int module_count, const char* output_e
 		else {
 			pe_buf_u8(&merged_text, 0xFF);
 			pe_buf_u8(&merged_text, 0x25);
-			pe_buf_u32(&merged_text, 0); // +2: IAT VA
+			pe_buf_u32(&merged_text, 0);
 		}
 	}
-
 	// 7. Compute Section RVAs
 	unsigned int text_rva = 0x1000u;
 	unsigned int text_vsize = (unsigned int)merged_text.size;
 	unsigned int data_rva = text_rva + align_up_u32(text_vsize > 0 ? text_vsize : 1u, PE_SECTION_ALIGNMENT);
 	unsigned int data_vsize = (unsigned int)merged_data.size;
 	unsigned int idata_rva = data_rva + align_up_u32(data_vsize > 0 ? data_vsize : 1u, PE_SECTION_ALIGNMENT);
-
-	// 8. Build .idata section (Import Directory Table + ILTs + IATs + Hint/Name entries)
-	int msvcrt_indices[512], msvcrt_cnt = 0;
-	int ucrt_indices[32], ucrt_cnt = 0;
-	int kern_indices[64], kern_cnt = 0;
+	// 8. Build .idata section dynamically for all active DLLs
+	char active_dlls[MAX_LINK_LIBS][64];
+	int active_dll_count = 0;
+	int dll_import_counts[MAX_LINK_LIBS] = { 0 };
 	for (int i = 0; i < g_import_count; i++) {
-		if (strcmp(g_imports[i].dll_name, "kernel32.dll") == 0) {
-			if (kern_cnt < 64) kern_indices[kern_cnt++] = i;
+		int d_idx = -1;
+		for (int d = 0; d < active_dll_count; d++) {
+			if (strcmp(active_dlls[d], g_imports[i].dll_name) == 0) {
+				d_idx = d;
+				break;
+			}
 		}
-		else if (strcmp(g_imports[i].dll_name, "ucrtbase.dll") == 0) {
-			if (ucrt_cnt < 32) ucrt_indices[ucrt_cnt++] = i;
+		if (d_idx == -1) {
+			d_idx = active_dll_count++;
+			strcpy(active_dlls[d_idx], g_imports[i].dll_name);
 		}
-		else {
-			if (msvcrt_cnt < 512) msvcrt_indices[msvcrt_cnt++] = i;
-		}
+		dll_import_counts[d_idx]++;
 	}
-
-	int dll_count = (msvcrt_cnt > 0 ? 1 : 0) + (ucrt_cnt > 0 ? 1 : 0) + (kern_cnt > 0 ? 1 : 0);
 	PeBuf idata_buf = { 0 };
-
-	int idt_size = (dll_count + 1) * 20;
-	int msvcrt_ilt_off = idt_size;
-	int ucrt_ilt_off = msvcrt_ilt_off + (msvcrt_cnt > 0 ? (msvcrt_cnt + 1) * 4 : 0);
-	int kern_ilt_off = ucrt_ilt_off + (ucrt_cnt > 0 ? (ucrt_cnt + 1) * 4 : 0);
-	int msvcrt_iat_off = kern_ilt_off + (kern_cnt > 0 ? (kern_cnt + 1) * 4 : 0);
-	int ucrt_iat_off = msvcrt_iat_off + (msvcrt_cnt > 0 ? (msvcrt_cnt + 1) * 4 : 0);
-	int kern_iat_off = ucrt_iat_off + (ucrt_cnt > 0 ? (ucrt_cnt + 1) * 4 : 0);
-	int names_start_off = kern_iat_off + (kern_cnt > 0 ? (kern_cnt + 1) * 4 : 0);
-
-	pe_buf_pad_to(&idata_buf, names_start_off);
-
-	int msvcrt_dll_name_off = 0, ucrt_dll_name_off = 0, kern_dll_name_off = 0;
-	if (msvcrt_cnt > 0) { msvcrt_dll_name_off = idata_buf.size; pe_buf_bytes(&idata_buf, "msvcrt.dll", 11); }
-	if (ucrt_cnt > 0) { ucrt_dll_name_off = idata_buf.size; pe_buf_bytes(&idata_buf, "ucrtbase.dll", 13); }
-	if (kern_cnt > 0) { kern_dll_name_off = idata_buf.size; pe_buf_bytes(&idata_buf, "kernel32.dll", 13); }
-
-	for (int k = 0; k < msvcrt_cnt; k++) {
-		int imp_idx = msvcrt_indices[k];
-		if ((idata_buf.size & 1) != 0) pe_buf_u8(&idata_buf, 0);
-		unsigned int hn_rva = idata_rva + (unsigned int)idata_buf.size;
-		pe_buf_u16(&idata_buf, 0);
-		const char* exp_name = map_dll_export_name(g_imports[imp_idx].func_name);
-		int flen = (int)strlen(exp_name) + 1;
-		pe_buf_bytes(&idata_buf, exp_name, flen);
-
-		pe_patch_u32(idata_buf.data, msvcrt_ilt_off + k * 4, hn_rva);
-		pe_patch_u32(idata_buf.data, msvcrt_iat_off + k * 4, hn_rva);
-		g_imports[imp_idx].iat_rva = (int)(idata_rva + (unsigned int)(msvcrt_iat_off + k * 4));
+	int idt_size = (active_dll_count + 1) * 20;
+	int ilt_offsets[MAX_LINK_LIBS] = { 0 };
+	int iat_offsets[MAX_LINK_LIBS] = { 0 };
+	int dll_name_offsets[MAX_LINK_LIBS] = { 0 };
+	int cursor = idt_size;
+	for (int d = 0; d < active_dll_count; d++) {
+		ilt_offsets[d] = cursor;
+		cursor += (dll_import_counts[d] + 1) * 4;
 	}
-	for (int k = 0; k < ucrt_cnt; k++) {
-		int imp_idx = ucrt_indices[k];
-		if ((idata_buf.size & 1) != 0) pe_buf_u8(&idata_buf, 0);
-		unsigned int hn_rva = idata_rva + (unsigned int)idata_buf.size;
-		pe_buf_u16(&idata_buf, 0);
-		const char* exp_name = map_dll_export_name(g_imports[imp_idx].func_name);
-		int flen = (int)strlen(exp_name) + 1;
-		pe_buf_bytes(&idata_buf, exp_name, flen);
-
-		pe_patch_u32(idata_buf.data, ucrt_ilt_off + k * 4, hn_rva);
-		pe_patch_u32(idata_buf.data, ucrt_iat_off + k * 4, hn_rva);
-		g_imports[imp_idx].iat_rva = (int)(idata_rva + (unsigned int)(ucrt_iat_off + k * 4));
+	int all_iat_start_off = cursor;
+	for (int d = 0; d < active_dll_count; d++) {
+		iat_offsets[d] = cursor;
+		cursor += (dll_import_counts[d] + 1) * 4;
 	}
-	for (int k = 0; k < kern_cnt; k++) {
-		int imp_idx = kern_indices[k];
-		if ((idata_buf.size & 1) != 0) pe_buf_u8(&idata_buf, 0);
-		unsigned int hn_rva = idata_rva + (unsigned int)idata_buf.size;
-		pe_buf_u16(&idata_buf, 0);
-		const char* exp_name = map_dll_export_name(g_imports[imp_idx].func_name);
-		int flen = (int)strlen(exp_name) + 1;
-		pe_buf_bytes(&idata_buf, exp_name, flen);
-
-		pe_patch_u32(idata_buf.data, kern_ilt_off + k * 4, hn_rva);
-		pe_patch_u32(idata_buf.data, kern_iat_off + k * 4, hn_rva);
-		g_imports[imp_idx].iat_rva = (int)(idata_rva + (unsigned int)(kern_iat_off + k * 4));
+	int all_iat_end_off = cursor;
+	pe_buf_pad_to(&idata_buf, all_iat_end_off);
+	for (int d = 0; d < active_dll_count; d++) {
+		dll_name_offsets[d] = idata_buf.size;
+		pe_buf_bytes(&idata_buf, active_dlls[d], (int)strlen(active_dlls[d]) + 1);
 	}
-
-	int desc_off = 0;
-	if (msvcrt_cnt > 0) {
-		pe_patch_u32(idata_buf.data, desc_off + 0, idata_rva + (unsigned int)msvcrt_ilt_off);
-		pe_patch_u32(idata_buf.data, desc_off + 12, idata_rva + (unsigned int)msvcrt_dll_name_off);
-		pe_patch_u32(idata_buf.data, desc_off + 16, idata_rva + (unsigned int)msvcrt_iat_off);
-		desc_off += 20;
+	for (int d = 0; d < active_dll_count; d++) {
+		int slot = 0;
+		for (int i = 0; i < g_import_count; i++) {
+			if (strcmp(g_imports[i].dll_name, active_dlls[d]) != 0) continue;
+			if ((idata_buf.size & 1) != 0) pe_buf_u8(&idata_buf, 0);
+			unsigned int hn_rva = idata_rva + (unsigned int)idata_buf.size;
+			pe_buf_u16(&idata_buf, 0);
+			const char* exp_name = map_dll_export_name(g_imports[i].func_name);
+			int flen = (int)strlen(exp_name) + 1;
+			pe_buf_bytes(&idata_buf, exp_name, flen);
+			pe_patch_u32(idata_buf.data, ilt_offsets[d] + slot * 4, hn_rva);
+			pe_patch_u32(idata_buf.data, iat_offsets[d] + slot * 4, hn_rva);
+			g_imports[i].iat_rva = (int)(idata_rva + (unsigned int)(iat_offsets[d] + slot * 4));
+			slot++;
+		}
+		int desc_off = d * 20;
+		pe_patch_u32(idata_buf.data, desc_off + 0, idata_rva + (unsigned int)ilt_offsets[d]);
+		pe_patch_u32(idata_buf.data, desc_off + 12, idata_rva + (unsigned int)dll_name_offsets[d]);
+		pe_patch_u32(idata_buf.data, desc_off + 16, idata_rva + (unsigned int)iat_offsets[d]);
 	}
-	if (ucrt_cnt > 0) {
-		pe_patch_u32(idata_buf.data, desc_off + 0, idata_rva + (unsigned int)ucrt_ilt_off);
-		pe_patch_u32(idata_buf.data, desc_off + 12, idata_rva + (unsigned int)ucrt_dll_name_off);
-		pe_patch_u32(idata_buf.data, desc_off + 16, idata_rva + (unsigned int)ucrt_iat_off);
-		desc_off += 20;
-	}
-	if (kern_cnt > 0) {
-		pe_patch_u32(idata_buf.data, desc_off + 0, idata_rva + (unsigned int)kern_ilt_off);
-		pe_patch_u32(idata_buf.data, desc_off + 12, idata_rva + (unsigned int)kern_dll_name_off);
-		pe_patch_u32(idata_buf.data, desc_off + 16, idata_rva + (unsigned int)kern_iat_off);
-		desc_off += 20;
-	}
-
 	// 9. Patch all IAT VAs into the jmp dword ptr [IAT] thunks in .text
 	for (int i = 0; i < g_import_count; i++) {
 		unsigned int iat_va = PE_IMAGE_BASE + (unsigned int)g_imports[i].iat_rva;
 		pe_patch_u32(merged_text.data, g_imports[i].thunk_text_offset + 2, iat_va);
 	}
-
-	// 10. Assemble _mainCRTStartup at .text offset 0 (fits inside 80-byte reservation)
+	// 10. Assemble _mainCRTStartup at .text offset 0
 	{
 		int p = crt_entry_offset;
-		// Align stack to 16 bytes
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xE4; merged_text.data[p++] = 0xF0; // and esp, -16
-
-		// Call __set_app_type(1) (_CONSOLE_APP = 1) to initialize msvcrt.dll stdio
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x0C; // sub esp, 12 (16-byte align)
-		merged_text.data[p++] = 0x6A; merged_text.data[p++] = 0x01;                               // push 1 (_CONSOLE_APP)
-		merged_text.data[p++] = 0xE8;                                                             // call __set_app_type
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xE4; merged_text.data[p++] = 0xF0;
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x0C;
+		merged_text.data[p++] = 0x6A; merged_text.data[p++] = 0x01;
+		merged_text.data[p++] = 0xE8;
 		int rel_sat = g_imports[imp_setapptype].thunk_text_offset - (p + 4);
 		pe_patch_u32(merged_text.data, p, (unsigned int)rel_sat); p += 4;
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x10; // add esp, 16
-
-		// Allocate 32 bytes of scratch space:
-		// [esp+0] = argc, [esp+4] = argv, [esp+8] = env, [esp+12] = startinfo
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x20; // sub esp, 32
-
-		// Push arguments for __getmainargs(&argc, &argv, &env, 0, &startinfo) right-to-left:
-		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x0C; // lea eax, [esp+12] (&startinfo)
-		merged_text.data[p++] = 0x50;                                                                                         // push eax
-		merged_text.data[p++] = 0x6A; merged_text.data[p++] = 0x00;                                                           // push 0 (doWildCard = 0)
-		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10; // lea eax, [esp+16] (&env)
-		merged_text.data[p++] = 0x50;                                                                                         // push eax
-		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10; // lea eax, [esp+16] (&argv)
-		merged_text.data[p++] = 0x50;                                                                                         // push eax
-		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10; // lea eax, [esp+16] (&argc)
-		merged_text.data[p++] = 0x50;                                                                                         // push eax
-
-		merged_text.data[p++] = 0xE8; // call __getmainargs
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x10;
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x20;
+		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x0C;
+		merged_text.data[p++] = 0x50;
+		merged_text.data[p++] = 0x6A; merged_text.data[p++] = 0x00;
+		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10;
+		merged_text.data[p++] = 0x50;
+		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10;
+		merged_text.data[p++] = 0x50;
+		merged_text.data[p++] = 0x8D; merged_text.data[p++] = 0x44; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x10;
+		merged_text.data[p++] = 0x50;
+		merged_text.data[p++] = 0xE8;
 		int rel_gma = g_imports[imp_getmainargs].thunk_text_offset - (p + 4);
 		pe_patch_u32(merged_text.data, p, (unsigned int)rel_gma); p += 4;
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x14; // add esp, 20 (cdecl cleanup)
-
-		// Load populated argc ([esp+0]) and argv ([esp+4]) and call main(argc, argv)
-		merged_text.data[p++] = 0x8B; merged_text.data[p++] = 0x74; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x04; // mov esi, [esp+4] (argv)
-		merged_text.data[p++] = 0x8B; merged_text.data[p++] = 0x3C; merged_text.data[p++] = 0x24;                               // mov edi, [esp+0] (argc)
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x08;                               // sub esp, 8 (16-byte align)
-		merged_text.data[p++] = 0x56;                                                                                           // push esi (argv)
-		merged_text.data[p++] = 0x57;                                                                                           // push edi (argc)
-		merged_text.data[p++] = 0xE8;                                                                                           // call main
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x14;
+		merged_text.data[p++] = 0x8B; merged_text.data[p++] = 0x74; merged_text.data[p++] = 0x24; merged_text.data[p++] = 0x04;
+		merged_text.data[p++] = 0x8B; merged_text.data[p++] = 0x3C; merged_text.data[p++] = 0x24;
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x08;
+		merged_text.data[p++] = 0x56;
+		merged_text.data[p++] = 0x57;
+		merged_text.data[p++] = 0xE8;
 		int rel_main = (int)g_syms[main_sym_idx].offset - (p + 4);
 		pe_patch_u32(merged_text.data, p, (unsigned int)rel_main); p += 4;
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x10;                               // add esp, 16
-
-		// Push return code (eax) and call ExitProcess
-		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x0C;                               // sub esp, 12
-		merged_text.data[p++] = 0x50;                                                                                           // push eax
-		merged_text.data[p++] = 0xE8;                                                                                           // call ExitProcess
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xC4; merged_text.data[p++] = 0x10;
+		merged_text.data[p++] = 0x83; merged_text.data[p++] = 0xEC; merged_text.data[p++] = 0x0C;
+		merged_text.data[p++] = 0x50;
+		merged_text.data[p++] = 0xE8;
 		int rel_exit = g_imports[imp_exit].thunk_text_offset - (p + 4);
 		pe_patch_u32(merged_text.data, p, (unsigned int)rel_exit); p += 4;
 	}
-
 	// 11. Apply all .text and .data relocations across all modules
 	for (int m = 0; m < module_count; m++) {
 		for (int r = 0; r < modules[m].text_reloc_count; r++) {
@@ -515,28 +643,26 @@ int pe_link_modules(PeObjModule* modules, int module_count, const char* output_e
 	pe_buf_u32(&pe, 0);
 	pe_buf_u16(&pe, 3);
 	pe_buf_u16(&pe, 0);
-	pe_buf_u32(&pe, 0x00800000u); // SizeOfStackReserve (8 MB)
-	pe_buf_u32(&pe, 0x00010000u); // SizeOfStackCommit (64 KB)
-	pe_buf_u32(&pe, 0x00100000u); // SizeOfHeapReserve (1 MB)
-	pe_buf_u32(&pe, 0x00010000u); // SizeOfHeapCommit (64 KB)
+	pe_buf_u32(&pe, 0x00800000u);
+	pe_buf_u32(&pe, 0x00010000u);
+	pe_buf_u32(&pe, 0x00100000u);
+	pe_buf_u32(&pe, 0x00010000u);
 	pe_buf_u32(&pe, 0);
 	pe_buf_u32(&pe, 16);
-
 	for (int d = 0; d < 16; d++) {
 		if (d == 1) {
 			pe_buf_u32(&pe, idata_rva);
-			pe_buf_u32(&pe, (unsigned int)(dll_count * 20));
+			pe_buf_u32(&pe, (unsigned int)(active_dll_count * 20));
 		}
-		else if (d == 12 && names_start_off > msvcrt_iat_off) {
-			pe_buf_u32(&pe, idata_rva + (unsigned int)msvcrt_iat_off);
-			pe_buf_u32(&pe, (unsigned int)(names_start_off - msvcrt_iat_off));
+		else if (d == 12 && all_iat_end_off > all_iat_start_off) {
+			pe_buf_u32(&pe, idata_rva + (unsigned int)all_iat_start_off);
+			pe_buf_u32(&pe, (unsigned int)(all_iat_end_off - all_iat_start_off));
 		}
 		else {
 			pe_buf_u32(&pe, 0);
 			pe_buf_u32(&pe, 0);
 		}
 	}
-
 	// Section Header 1: .text
 	pe_buf_bytes(&pe, ".text\0\0\0", 8);
 	pe_buf_u32(&pe, text_vsize);

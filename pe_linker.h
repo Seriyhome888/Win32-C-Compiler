@@ -7,14 +7,12 @@
 
 #include <stdio.h>
 
-// Relocation entry matching emit.c COFF representation
 typedef struct {
 	unsigned int virtual_addr;
 	int sym_index;
 	unsigned short type; // 0x0006 = DIR32, 0x0014 = REL32
 } PeObjReloc;
 
-// Symbol entry matching emit.c COFF representation
 typedef struct {
 	char name[64];
 	unsigned int value;
@@ -24,7 +22,6 @@ typedef struct {
 	int is_c_symbol;       // 1 = C symbol (leading '_' in COFF), 0 = internal label
 } PeObjSym;
 
-// In-memory compiled translation unit snapshot
 typedef struct {
 	unsigned char* text_data;
 	int text_size;
@@ -41,6 +38,10 @@ typedef struct {
 	PeObjSym* syms;
 	int sym_count;
 } PeObjModule;
+
+// Registers an external DLL (e.g. "kernel32", "msvcrt", "user32.dll") and optional search paths (-L)
+void pe_add_library(const char* lib_name);
+void pe_add_lib_dir(const char* dir_path);
 
 // Links an array of compiled PeObjModule objects directly into a standalone Win32 PE32 .exe
 int pe_link_modules(PeObjModule* modules, int module_count, const char* output_exe_path);

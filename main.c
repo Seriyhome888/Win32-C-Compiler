@@ -112,6 +112,16 @@ int main(int argc, char* argv[]) {
 			else if (i + 1 < argc) add_include_dir(argv[++i]);
 			else { fprintf(stderr, "Error: Missing directory path after -I.\n"); return 1; }
 		}
+		else if (strncmp(argv[i], "-L", 2) == 0) {
+			if (argv[i][2] != '\0') pe_add_lib_dir(argv[i] + 2);
+			else if (i + 1 < argc) pe_add_lib_dir(argv[++i]);
+			else { fprintf(stderr, "Error: Missing directory path after -L.\n"); return 1; }
+		}
+		else if (strncmp(argv[i], "-l", 2) == 0) {
+			if (argv[i][2] != '\0') pe_add_library(argv[i] + 2);
+			else if (i + 1 < argc) pe_add_library(argv[++i]);
+			else { fprintf(stderr, "Error: Missing library name after -l.\n"); return 1; }
+		}
 		else if (strcmp(argv[i], "-c") == 0) {
 			force_obj = 1;
 		}
@@ -121,6 +131,9 @@ int main(int argc, char* argv[]) {
 		else if (strcmp(argv[i], "-o") == 0) {
 			if (i + 1 < argc) output_file = argv[++i];
 			else { fprintf(stderr, "Error: Missing filename after -o.\n"); return 1; }
+		}
+		else if (ends_with_ext(argv[i], ".dll")) {
+			pe_add_library(argv[i]);
 		}
 		else if (input_count < MAX_INPUT_FILES) {
 			// Backward compatibility: `cc_compiler input.c output.asm`
