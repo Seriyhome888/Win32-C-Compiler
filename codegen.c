@@ -2,6 +2,8 @@
 #include "emit.h"
 #include <stdarg.h>
 
+static int current_func_cleanup_bytes = 0;
+
 #define MAX_SPILLS 8192 
 static int spill_base_offset = 0;
 
@@ -808,10 +810,12 @@ void emit_code(ASTNode* node) {
 	case AST_UNION_DECL:
 	case AST_VAR_DECL:
 		break;
+
 	case AST_FUNC_DECL: {
 		reset_register_pool();
 		spill_base_offset = node->int_val;
 		spill_stack_offset = node->int_val;
+		current_func_cleanup_bytes = node->param_bytes;
 		int func_exit_lbl = gen_label();
 		node->op = func_exit_lbl;
 		Symbol* fn = lookup_symbol(node->name);
@@ -820,9 +824,11 @@ void emit_code(ASTNode* node) {
 		int done_lbl = (total_frame >= 4096) ? gen_label() : -1;
 		emit_begin_func(node->name, (fn && fn->is_static), total_frame, probe_lbl, done_lbl);
 		emit_code(node->body);
-		emit_end_func(node->name);
+		emit_end_func(node->name, current_func_cleanup_bytes);
+		current_func_cleanup_bytes = 0;
 		break;
 	}
+
 	case AST_IDENT: {
 		Symbol* sym = lookup_symbol(node->name);
 		if (!sym) { fprintf(stderr, "Semantic Error: '%s' unresolved.\n", node->name); exit(1); }
@@ -1864,7 +1870,7 @@ void emit_code(ASTNode* node) {
 				free_register(node->left->int_val);
 			}
 		}
-		emit_func_epilogue_ret();
+		emit_func_epilogue_ret(current_func_cleanup_bytes);
 		break;
 	}
 
@@ -1958,18 +1964,26 @@ void emit_code(ASTNode* node) {
 			total_stack_bytes += 4;
 		}
 
+		int call_is_stdcall = 0;
 		if (node->is_indirect) {
+			DataType t = node->right->type;
+			while (t.kind == TYPE_POINTER && t.base_type) t = *(t.base_type);
+			if (t.kind == TYPE_FUNC && t.is_stdcall) call_is_stdcall = 1;
 			emit_code(node->right);
 			HwReg hw_fn = ensure_register_loaded(node->right->int_val);
 			emit_call_indirect(hw_fn);
 			free_register(node->right->int_val);
 		}
 		else {
+			if (callee_sym && (callee_sym->is_stdcall || callee_sym->type.is_stdcall)) {
+				call_is_stdcall = 1;
+			}
 			emit_call_direct(node->name);
 		}
-		if (total_stack_bytes > 0) {
+		if (total_stack_bytes > 0 && !call_is_stdcall) {
 			emit_add_ri(HW_ESP, total_stack_bytes);
 		}
+
 		for (int i = 0; i < 3; i++) {
 			if (hw_owner[i] != -1) {
 				spill_hw_reg(i);

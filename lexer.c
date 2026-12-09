@@ -181,6 +181,7 @@ Token next_token(void) {
 		else if (strcmp(tok.lexeme, "double") == 0) tok.type = TOKEN_DOUBLE;
 		else if (strcmp(tok.lexeme, "const") == 0) tok.type = TOKEN_CONST;
 		else if (strcmp(tok.lexeme, "volatile") == 0) tok.type = TOKEN_VOLATILE;
+		else if (strcmp(tok.lexeme, "__stdcall") == 0 || strcmp(tok.lexeme, "_stdcall") == 0) tok.type = TOKEN_STDCALL;
 		else tok.type = TOKEN_IDENT;
 		return tok;
 	}

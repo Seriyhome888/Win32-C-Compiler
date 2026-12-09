@@ -675,29 +675,45 @@ static int parse_array_bound(void) {
 }
 
 // Parses standard declarators AND function pointer declarators: e.g. (*fp)(int, int) or (*ops[4])(int)
-static DataType parse_declarator(DataType base_type, char* out_name) {
-	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+static DataType parse_declarator(DataType base_type, char* out_name, int* out_is_stdcall) {
+	if (out_is_stdcall) *out_is_stdcall = 0;
+
+	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST ||
+		cur_tok.type == TOKEN_VOLATILE || cur_tok.type == TOKEN_STDCALL) {
 		if (cur_tok.type == TOKEN_STAR) {
 			match(TOKEN_STAR);
 			base_type = make_pointer_to(base_type);
+		}
+		else if (cur_tok.type == TOKEN_STDCALL) {
+			match(TOKEN_STDCALL);
+			if (out_is_stdcall) *out_is_stdcall = 1;
 		}
 		else {
 			match(cur_tok.type);
 		}
 	}
 
-	// Check for function pointer grouping: (*name...)
-	if (cur_tok.type == TOKEN_LPAREN && peek_next_token().type == TOKEN_STAR) {
+	// Check for function pointer grouping: (*name...) or (__stdcall *name...)
+	if (cur_tok.type == TOKEN_LPAREN &&
+		(peek_next_token().type == TOKEN_STAR || peek_next_token().type == TOKEN_STDCALL)) {
 		match(TOKEN_LPAREN);
+		int fp_stdcall = 0;
+		if (cur_tok.type == TOKEN_STDCALL) {
+			fp_stdcall = 1;
+			match(TOKEN_STDCALL);
+		}
 		int ptr_depth = 0;
 		while (cur_tok.type == TOKEN_STAR) {
 			match(TOKEN_STAR);
 			ptr_depth++;
 		}
+		if (cur_tok.type == TOKEN_STDCALL) {
+			fp_stdcall = 1;
+			match(TOKEN_STDCALL);
+		}
 		strcpy(out_name, cur_tok.lexeme);
 		match(TOKEN_IDENT);
 
-		// Optional array on the function pointer itself: int (*ops[4])(int)
 		int arr_dims[8] = { 0 };
 		int arr_count = 0;
 		while (cur_tok.type == TOKEN_LBRACKET) {
@@ -707,8 +723,8 @@ static DataType parse_declarator(DataType base_type, char* out_name) {
 		}
 		match(TOKEN_RPAREN);
 
-		// Build TYPE_FUNC returning base_type, wrapped in pointer(s), then optional array
 		DataType full_type = make_func_returning(base_type);
+		full_type.is_stdcall = fp_stdcall;
 		for (int i = 0; i < ptr_depth; i++) {
 			full_type = make_pointer_to(full_type);
 		}
@@ -1467,7 +1483,7 @@ ASTNode* parse_struct_or_union_with_tag(int is_union, const char* name) {
 		// 2. Loop across comma-separated member declarators: e.g., int x, *y, z;
 		while (1) {
 			char m_name[64];
-			DataType m_type = parse_declarator(base_m_type, m_name);
+			DataType m_type = parse_declarator(base_m_type, m_name, NULL);
 
 			// 3. Support fixed-size array members inside structs/unions
 			while (cur_tok.type == TOKEN_LBRACKET) {
@@ -1689,7 +1705,8 @@ ASTNode* parse_program(void) {
 	DataType base_decl_type = decl_type;
 
 	char name[64];
-	decl_type = parse_declarator(base_decl_type, name);
+	int is_func_stdcall = 0;
+	decl_type = parse_declarator(base_decl_type, name, &is_func_stdcall);
 	ret_kind = decl_type.kind;
 
 	// 7. BRANCH A: GLOBAL / STATIC / EXTERN VARIABLE DECLARATION (not followed by '(')
@@ -1785,7 +1802,7 @@ ASTNode* parse_program(void) {
 
 			if (cur_tok.type == TOKEN_COMMA) {
 				match(TOKEN_COMMA);
-				decl_type = parse_declarator(base_decl_type, name);
+				decl_type = parse_declarator(base_decl_type, name, &is_func_stdcall);
 			}
 			else {
 				break;
@@ -1838,7 +1855,7 @@ ASTNode* parse_program(void) {
 		DataType pt = parse_base_type();
 
 		char p_name[64];
-		pt = parse_declarator(pt, p_name);
+		pt = parse_declarator(pt, p_name, &is_func_stdcall);
 
 		while (cur_tok.type == TOKEN_LBRACKET) {
 			match(TOKEN_LBRACKET);
@@ -1885,7 +1902,9 @@ ASTNode* parse_program(void) {
 	match(TOKEN_RPAREN);
 
 	// Build function type wrapping its return type (decl_type)
+	int param_bytes = arg_off - 8;
 	DataType func_type = make_func_returning(decl_type);
+	func_type.is_stdcall = is_func_stdcall;
 
 	// 9. CRITICAL HEADER PROTOTYPE LOOKAHEAD CHECK
 	if (cur_tok.type == TOKEN_SEMI) {
@@ -1936,6 +1955,7 @@ ASTNode* parse_program(void) {
 	}
 	ASTNode* n = create_node(AST_FUNC_DECL);
 	strcpy(n->name, name);
+	n->param_bytes = is_func_stdcall ? param_bytes : 0;
 	n->body = parse_stmt();
 	// Align local variable stack allocation to 16-byte boundary
 	n->int_val = ((max_function_stack_bytes + 15) & ~15) + 16;
@@ -1954,7 +1974,7 @@ ASTNode* parse_stmt(void) {
 
 		while (1) {
 			char alias_name[64];
-			DataType full_t = parse_declarator(base_t, alias_name);
+			DataType full_t = parse_declarator(base_t, alias_name, NULL);
 			parse_array_dimensions(&full_t);
 
 			Symbol* sym = (Symbol*)calloc(1, sizeof(Symbol));
@@ -2011,7 +2031,8 @@ ASTNode* parse_stmt(void) {
 		}
 
 		char name[64];
-		DataType vt = parse_declarator(base_vt, name);
+		int is_func_stdcall = 0;
+		DataType vt = parse_declarator(base_vt, name, &is_func_stdcall);
 
 		// Block-scope function prototype: e.g., extern int helper(int x); or void clear_local_symbols(void);
 		if (cur_tok.type == TOKEN_LPAREN) {
@@ -2263,7 +2284,7 @@ ASTNode* parse_stmt(void) {
 
 			if (cur_tok.type == TOKEN_COMMA) {
 				match(TOKEN_COMMA);
-				vt = parse_declarator(base_vt, name);
+				vt = parse_declarator(base_vt, name, NULL);
 			}
 			else {
 				break;

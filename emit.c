@@ -534,15 +534,20 @@ void emit_begin_func(const char* name, int is_static, int total_frame, int probe
 		}
 	}
 }
-void emit_end_func(const char* name) {
+
+void emit_end_func(const char* name, int callee_cleanup_bytes) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("    mov esp, ebp\n    pop ebp\n    ret\n%s endp\n\n", name);
+		if (callee_cleanup_bytes > 0)
+			printf("    mov esp, ebp\n    pop ebp\n    ret %d\n%s endp\n\n", callee_cleanup_bytes, name);
+		else
+			printf("    mov esp, ebp\n    pop ebp\n    ret\n%s endp\n\n", name);
 	}
 	else {
-		emit_func_epilogue_ret();
+		emit_func_epilogue_ret(callee_cleanup_bytes);
 		obj_resolve_label_patches();
 	}
 }
+
 void emit_label(int label_id) {
 	if (current_mode == EMIT_MODE_ASM) {
 		printf("$$L%d:\n", label_id);
@@ -1089,14 +1094,28 @@ void emit_call_indirect(HwReg target_reg) {
 	if (current_mode == EMIT_MODE_ASM) printf("    call %s\n", gpr32[target_reg]);
 	else { buf_push_u8(&text_buf, 0xFF); obj_emit_modrm_reg(2, (int)target_reg); }
 }
-void emit_func_epilogue_ret(void) {
-	if (current_mode == EMIT_MODE_ASM) printf("    mov esp, ebp\n    pop ebp\n    ret\n");
+
+void emit_func_epilogue_ret(int callee_cleanup_bytes) {
+	if (current_mode == EMIT_MODE_ASM) {
+		if (callee_cleanup_bytes > 0)
+			printf("    mov esp, ebp\n    pop ebp\n    ret %d\n", callee_cleanup_bytes);
+		else
+			printf("    mov esp, ebp\n    pop ebp\n    ret\n");
+	}
 	else {
 		emit_mov_rr(HW_ESP, HW_EBP);
 		emit_pop_r(HW_EBP);
-		buf_push_u8(&text_buf, 0xC3); // ret
+		if (callee_cleanup_bytes > 0) {
+			buf_push_u8(&text_buf, 0xC2); // ret imm16
+			buf_push_u8(&text_buf, (unsigned char)(callee_cleanup_bytes & 0xFF));
+			buf_push_u8(&text_buf, (unsigned char)((callee_cleanup_bytes >> 8) & 0xFF));
+		}
+		else {
+			buf_push_u8(&text_buf, 0xC3); // ret
+		}
 	}
 }
+
 void emit_rep_movsb(void) {
 	if (current_mode == EMIT_MODE_ASM) printf("    rep movsb\n");
 	else {

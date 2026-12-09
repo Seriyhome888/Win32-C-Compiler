@@ -31,7 +31,7 @@ typedef enum {
 	TOKEN_INC, TOKEN_DEC,
 	TOKEN_ENUM, TOKEN_SHORT, TOKEN_LONG, TOKEN_SIGNED, TOKEN_UNSIGNED,
 	TOKEN_INT, TOKEN_FLOAT, TOKEN_DOUBLE,
-	TOKEN_CONST, TOKEN_VOLATILE
+	TOKEN_CONST, TOKEN_VOLATILE, TOKEN_STDCALL
 } TokenType;
 
 typedef struct {
@@ -49,6 +49,7 @@ typedef enum {
 typedef struct DataType {
 	DataTypeKind kind;
 	int is_unsigned;             // 1 = unsigned, 0 = signed
+	int is_stdcall;              // 1 = __stdcall (callee cleans stack), 0 = __cdecl
 	struct DataType* base_type;  // For TYPE_POINTER: pointee type; for TYPE_FUNC: return type
 	char struct_name[64];
 	int is_array;
@@ -82,6 +83,7 @@ typedef struct ASTNode {
 	struct ASTNode* body;
 	struct ASTNode* else_body;
 	struct ASTNode* next;
+	int param_bytes;
 } ASTNode;
 
 typedef struct {
@@ -106,6 +108,7 @@ typedef struct Symbol {
 	int offset;
 	int scope_level;
 	int is_variadic;
+	int is_stdcall;        // 1 = __stdcall calling convention
 	int is_extern;         // 1 if it's an external prototype, 0 otherwise
 	int is_typedef;        // 1 if symbol is a type alias, 0 if regular variable
 	int is_register;       // 1 if declared with 'register' storage class

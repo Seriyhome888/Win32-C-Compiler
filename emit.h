@@ -57,7 +57,7 @@ void emit_end_module(void);
 void emit_begin_func(const char* name, int is_static, int total_frame, int probe_lbl, int done_lbl);
 void emit_set_obj_output(const char* filename);
 void emit_capture_obj_module(PeObjModule* out_mod);
-void emit_end_func(const char* name);
+void emit_end_func(const char* name, int callee_cleanup_bytes); 
 void emit_label(int label_id);
 void emit_comment(const char* text);
 
@@ -125,7 +125,7 @@ void emit_push_r(HwReg reg);
 void emit_pop_r(HwReg reg);
 void emit_call_direct(const char* func_name);
 void emit_call_indirect(HwReg target_reg);
-void emit_func_epilogue_ret(void);
+void emit_func_epilogue_ret(int callee_cleanup_bytes);
 void emit_rep_movsb(void);
 
 // SSE2 & x87 Floating-Point Instructions
