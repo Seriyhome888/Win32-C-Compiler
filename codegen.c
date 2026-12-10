@@ -413,9 +413,42 @@ typedef struct { int cond_lbl; int end_lbl; } LoopFrame;
 static LoopFrame loop_stack[32];
 static int loop_stack_top = 0;
 
+#define MAX_GOTO_LABELS 256
+typedef struct {
+	char name[64];
+	int asm_label_id;
+	int is_defined;
+} GotoLabel;
+
+static GotoLabel goto_labels[MAX_GOTO_LABELS];
+static int goto_label_count = 0;
+
+static void reset_goto_labels(void) {
+	goto_label_count = 0;
+}
+
+static int get_or_create_goto_label(const char* name) {
+	for (int i = 0; i < goto_label_count; i++) {
+		if (strcmp(goto_labels[i].name, name) == 0) {
+			return i;
+		}
+	}
+	if (goto_label_count >= MAX_GOTO_LABELS) {
+		fprintf(stderr, "Backend Error: Too many goto labels in function (max %d).\n", MAX_GOTO_LABELS);
+		exit(1);
+	}
+	int idx = goto_label_count++;
+	strncpy(goto_labels[idx].name, name, sizeof(goto_labels[idx].name) - 1);
+	goto_labels[idx].name[sizeof(goto_labels[idx].name) - 1] = '\0';
+	goto_labels[idx].asm_label_id = gen_label();
+	goto_labels[idx].is_defined = 0;
+	return idx;
+}
+
 void reset_codegen_state(void) {
 	literal_pool_count = 0;
 	label_id = 0;
+	reset_goto_labels();
 }
 
 static int get_array_element_size(DataType type) {
@@ -813,6 +846,7 @@ void emit_code(ASTNode* node) {
 
 	case AST_FUNC_DECL: {
 		reset_register_pool();
+		reset_goto_labels();
 		spill_base_offset = node->int_val;
 		spill_stack_offset = node->int_val;
 		current_func_cleanup_bytes = node->param_bytes;
@@ -824,6 +858,13 @@ void emit_code(ASTNode* node) {
 		int done_lbl = (total_frame >= 4096) ? gen_label() : -1;
 		emit_begin_func(node->name, (fn && fn->is_static), total_frame, probe_lbl, done_lbl);
 		emit_code(node->body);
+		for (int i = 0; i < goto_label_count; i++) {
+			if (!goto_labels[i].is_defined) {
+				fprintf(stderr, "Semantic Error: Label '%s' used in goto but not defined in function '%s'.\n",
+					goto_labels[i].name, node->name);
+				exit(1);
+			}
+		}
 		emit_end_func(node->name, current_func_cleanup_bytes);
 		current_func_cleanup_bytes = 0;
 		break;
@@ -2144,6 +2185,35 @@ void emit_code(ASTNode* node) {
 			break;
 		}
 	}
+
+	case AST_GOTO: {
+		int idx = get_or_create_goto_label(node->name);
+		emit_jmp(goto_labels[idx].asm_label_id);
+		break;
+	}
+
+	case AST_LABEL: {
+		int idx = get_or_create_goto_label(node->name);
+		if (goto_labels[idx].is_defined) {
+			fprintf(stderr, "Semantic Error: Duplicate label '%s'.\n", node->name);
+			exit(1);
+		}
+		goto_labels[idx].is_defined = 1;
+		reset_register_pool();
+		emit_label(goto_labels[idx].asm_label_id);
+		if (node->left) {
+			emit_code(node->left);
+			if (node->left->kind == AST_CALL || node->left->kind == AST_BINOP ||
+				node->left->kind == AST_LITERAL || node->left->kind == AST_IDENT ||
+				node->left->kind == AST_ASSIGN || node->left->kind == AST_UNOP ||
+				node->left->kind == AST_POST_INC || node->left->kind == AST_POST_DEC ||
+				node->left->kind == AST_TERNARY) {
+				free_expr_result(node->left);
+			}
+		}
+		break;
+	}
+
 	case AST_SWITCH: {
 		int l_end = gen_label();
 		int l_default = -1;

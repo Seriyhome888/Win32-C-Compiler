@@ -31,7 +31,8 @@ typedef enum {
 	TOKEN_INC, TOKEN_DEC,
 	TOKEN_ENUM, TOKEN_SHORT, TOKEN_LONG, TOKEN_SIGNED, TOKEN_UNSIGNED,
 	TOKEN_INT, TOKEN_FLOAT, TOKEN_DOUBLE,
-	TOKEN_CONST, TOKEN_VOLATILE, TOKEN_STDCALL
+	TOKEN_CONST, TOKEN_VOLATILE, TOKEN_STDCALL,
+	TOKEN_GOTO
 } TokenType;
 
 typedef struct {
@@ -66,7 +67,9 @@ typedef enum {
 	AST_SWITCH, AST_CASE, AST_DEFAULT,
 	AST_POST_INC, AST_POST_DEC,
 	AST_TERNARY,
-	AST_INIT_LIST
+	AST_INIT_LIST,
+	AST_GOTO,   /* goto label; */
+	AST_LABEL,  /* label: <stmt>  (node->name = label, node->left = stmt) */
 } ASTNodeKind;
 
 typedef struct ASTNode {

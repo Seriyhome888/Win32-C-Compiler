@@ -1998,6 +1998,41 @@ ASTNode* parse_stmt(void) {
 		return create_node(AST_VAR_DECL);
 	}
 
+	if (cur_tok.type == TOKEN_GOTO) {
+		match(TOKEN_GOTO);
+		if (cur_tok.type != TOKEN_IDENT) {
+			fprintf(stderr, "Parse Error: Expected label identifier after 'goto'.\n");
+			exit(1);
+		}
+		ASTNode* node = create_node(AST_GOTO);
+		strcpy(node->name, cur_tok.lexeme);
+		match(TOKEN_IDENT);
+		match(TOKEN_SEMI);
+		return node;
+	}
+
+	if (cur_tok.type == TOKEN_IDENT && peek_next_token().type == TOKEN_COLON) {
+		ASTNode* n = create_node(AST_LABEL);
+		strcpy(n->name, cur_tok.lexeme);
+		match(TOKEN_IDENT);
+		match(TOKEN_COLON);
+		if (cur_tok.type == TOKEN_RBRACE) {
+			// Handles a trailing label right before '}' (e.g. `done: }`)
+			n->left = NULL;
+		}
+		else {
+			n->left = parse_stmt(); // C89 requires a statement after a label
+		}
+		return n;
+	}
+
+	if (cur_tok.type == TOKEN_SEMI) {
+		match(TOKEN_SEMI);
+		ASTNode* nop = create_node(AST_VAR_DECL);
+		nop->int_val = -1;
+		return nop;
+	}
+
 	// 2. LOCAL DECLARATIONS: static, extern, auto, register, void, or type name
 	if (cur_tok.type == TOKEN_STATIC || cur_tok.type == TOKEN_EXTERN ||
 		cur_tok.type == TOKEN_AUTO || cur_tok.type == TOKEN_REGISTER ||

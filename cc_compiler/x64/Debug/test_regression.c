@@ -1844,6 +1844,90 @@ int test_struct_by_value(void) {
 	return 1;
 }
 
+int goto_helper(int trigger) {
+	int x = 10;
+	if (trigger) {
+		x = 77;
+		goto done;
+	}
+	x = 0;
+done:
+	return x;
+}
+
+int test_goto(void) {
+	// 1. Forward goto
+	int val = 1;
+	goto skip_assign;
+	val = 999;
+skip_assign:
+	if (val != 1) {
+		printf("Goto Test (Forward) FAILED: val=%d\n", val);
+		return 0;
+	}
+
+	// 2. Backward goto loop
+	int count = 0;
+	int sum = 0;
+loop_top:
+	if (count < 5) {
+		sum += count;
+		count++;
+		goto loop_top;
+	}
+	if (sum != 10 || count != 5) {
+		printf("Goto Test (Backward Loop) FAILED: sum=%d, count=%d\n", sum, count);
+		return 0;
+	}
+
+	// 3. Escape deeply nested loops
+	int found_i = -1;
+	int found_j = -1;
+	for (int i = 0; i < 4; i++) {
+		for (int j = 0; j < 4; j++) {
+			if (i == 2 && j == 3) {
+				found_i = i;
+				found_j = j;
+				goto found_target;
+			}
+		}
+	}
+found_target:
+	if (found_i != 2 || found_j != 3) {
+		printf("Goto Test (Nested Loop Escape) FAILED: i=%d, j=%d\n", found_i, found_j);
+		return 0;
+	}
+
+	// 4. Separate namespace (variable 'done' vs label 'done:') & cross-function label reuse
+	int done = 5;
+	int helper_res = goto_helper(1);
+	if (helper_res != 77) {
+		printf("Goto Test (Helper Label Isolation) FAILED: helper_res=%d\n", helper_res);
+		return 0;
+	}
+	goto done;
+	done = 0;
+done:
+	done += 10;
+	if (done != 15) {
+		printf("Goto Test (Label/Var Namespace) FAILED: done=%d\n", done);
+		return 0;
+	}
+
+	// 5. Empty labeled statement (label: ;)
+	int tail = 1;
+	goto end_lbl;
+	tail = 0;
+end_lbl:;
+	if (tail != 1) {
+		printf("Goto Test (Empty Labeled Stmt) FAILED: tail=%d\n", tail);
+		return 0;
+	}
+
+	printf("Goto & Labels (Forward, Backward, Nested Escape, Isolation, Empty) PASSED!\n");
+	return 1;
+}
+
 int main()
 {
 	int result;
@@ -2026,13 +2110,14 @@ int main()
 	passed += test_compiler_bugfixes();
 	passed += test_double_conditions();
 	passed += test_struct_by_value();
+	passed += test_goto();
 
-	if (passed == 21) {
-		printf("ALL 21 BUGFIX TESTS PASSED!\n");
+	if (passed == 22) {
+		printf("ALL 22 BUGFIX TESTS PASSED!\n");
 		return 0;
 	}
 	else {
-		printf("SOME TESTS FAILED (%d / 21 passed)\n", passed);
+		printf("SOME TESTS FAILED (%d / 22 passed)\n", passed);
 		return 1;
 	}
 
