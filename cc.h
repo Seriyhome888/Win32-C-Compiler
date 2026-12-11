@@ -12,7 +12,7 @@
 
 // Token and AST Definitions
 typedef enum {
-	TOKEN_EOF, TOKEN_IDENT, TOKEN_INT_LIT, TOKEN_FLOAT_LIT, TOKEN_STRING,
+	TOKEN_EOF, TOKEN_IDENT, TOKEN_INT_LIT, TOKEN_FLOAT_LIT, TOKEN_DOUBLE_LIT, TOKEN_STRING,
 	TOKEN_PLUS, TOKEN_MINUS, TOKEN_STAR, TOKEN_SLASH, TOKEN_AMP,
 	TOKEN_ASSIGN, TOKEN_ADD_ASSIGN, TOKEN_SUB_ASSIGN, TOKEN_MUL_ASSIGN, TOKEN_DIV_ASSIGN, TOKEN_MOD_ASSIGN,
 	TOKEN_BITOR, TOKEN_BITXOR, TOKEN_BITNOT, TOKEN_LSHIFT, TOKEN_RSHIFT,
@@ -39,6 +39,7 @@ typedef struct {
 	TokenType type;
 	char lexeme[512]; // Sized array bounds protection
 	int int_val;
+	int is_unsigned;
 	double float_val;
 } Token;
 
@@ -52,6 +53,9 @@ typedef struct DataType {
 	int is_unsigned;             // 1 = unsigned, 0 = signed
 	int is_stdcall;              // 1 = __stdcall (callee cleans stack), 0 = __cdecl
 	struct DataType* base_type;  // For TYPE_POINTER: pointee type; for TYPE_FUNC: return type
+	struct DataType* param_types; // For TYPE_FUNC: prototype parameter types
+	int param_count;              // For TYPE_FUNC: number of fixed prototype parameters
+	int has_prototype;            // For TYPE_FUNC: 1 if prototype parameter list was provided
 	char struct_name[64];
 	int is_array;
 	int dimensions[8];
@@ -61,7 +65,7 @@ typedef struct DataType {
 typedef enum {
 	AST_PROGRAM, AST_FUNC_DECL, AST_VAR_DECL, AST_STRUCT_DECL,
 	AST_BLOCK, AST_IF, AST_WHILE, AST_DO_WHILE, AST_FOR, AST_BREAK, AST_CONTINUE,
-	AST_ASSIGN, AST_RETURN, AST_BINOP, AST_UNOP, AST_LITERAL,
+	AST_ASSIGN, AST_COMPOUND_ASSIGN, AST_RETURN, AST_BINOP, AST_UNOP, AST_LITERAL,
 	AST_IDENT, AST_MEMBER_ACCESS, AST_ARRAY_ACCESS,
 	AST_CALL, AST_UNION_DECL,
 	AST_SWITCH, AST_CASE, AST_DEFAULT,
@@ -80,6 +84,7 @@ typedef struct ASTNode {
 	int int_val;
 	double float_val;
 	DataType type;
+	struct Symbol* sym; // Bound symbol resolved during parsing (prevents sibling-block shadowing collisions)
 	struct ASTNode* left;
 	struct ASTNode* right;
 	struct ASTNode* cond;
@@ -115,7 +120,8 @@ typedef struct Symbol {
 	int is_extern;         // 1 if it's an external prototype, 0 otherwise
 	int is_typedef;        // 1 if symbol is a type alias, 0 if regular variable
 	int is_register;       // 1 if declared with 'register' storage class
-	int is_enum_const;	   // 1 if symbol is an enum constant (value stored in init_int)	
+	int is_enum_const;	   // 1 if symbol is an enum constant (value stored in init_int)
+	int is_hidden;         // 1 once enclosing block scope exits (kept alive for codegen)
 	struct Symbol* next;
 	InitElem* init_elems;   // Dynamically allocated flat initializer list for .data
 	int init_elem_count;

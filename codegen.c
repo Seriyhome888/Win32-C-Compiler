@@ -3,6 +3,13 @@
 #include <stdarg.h>
 
 static int current_func_cleanup_bytes = 0;
+static DataType current_func_ret_type;
+
+static Symbol* resolve_ident_symbol(ASTNode* node) {
+	if (!node) return NULL;
+	if (node->sym) return node->sym;
+	return lookup_symbol(node->name);
+}
 
 #define MAX_SPILLS 8192 
 static int spill_base_offset = 0;
@@ -237,12 +244,31 @@ static int is_double_scalar(DataType t) {
 	return (t.kind == TYPE_DOUBLE && t.base_type == NULL && !t.is_array);
 }
 
+static int is_float_scalar(DataType t) {
+	return (t.kind == TYPE_FLOAT && t.base_type == NULL && !t.is_array);
+}
+
 static int is_short_scalar(DataType t) {
 	return (t.kind == TYPE_SHORT && t.base_type == NULL && !t.is_array);
 }
 
 static int is_char_scalar(DataType t) {
 	return (t.kind == TYPE_CHAR && t.base_type == NULL && !t.is_array);
+}
+
+static int is_int_scalar(DataType t) {
+	return ((t.kind == TYPE_INT || t.kind == TYPE_SHORT || t.kind == TYPE_CHAR) && t.base_type == NULL && !t.is_array);
+}
+
+static void emit_narrow_extend(HwReg reg, DataType t) {
+	if (is_char_scalar(t)) {
+		if (t.is_unsigned) emit_movzx_rr(reg, reg, 1);
+		else               emit_movsx_rr(reg, reg, 1);
+	}
+	else if (is_short_scalar(t)) {
+		if (t.is_unsigned) emit_movzx_rr(reg, reg, 2);
+		else               emit_movsx_rr(reg, reg, 2);
+	}
 }
 
 static int is_struct_or_union_val(DataType t) {
@@ -409,6 +435,132 @@ HwReg ensure_register_loaded(int v) {
 
 static int label_id = 0;
 int gen_label(void) { return label_id++; }
+
+static void emit_int_to_double(int dst_xmm, HwReg src, int is_unsigned) {
+	emit_cvtsi2sd(dst_xmm, src);
+	if (is_unsigned) {
+		int lbl_const = gen_label();
+		int lbl_done = gen_label();
+		char lbl_name[64];
+		snprintf(lbl_name, sizeof(lbl_name), "u32_f64_%d", lbl_const);
+		emit_inline_real8("u32_f64", lbl_const, 4294967296.0);
+		emit_cmp_ri(src, 0);
+		emit_jcc(CC_GE, lbl_done);
+		emit_addsd_xm(dst_xmm, mem_sym(lbl_name, 0));
+		emit_label(lbl_done);
+	}
+}
+
+static void emit_int_to_float(int dst_xmm, HwReg src, int is_unsigned) {
+	if (is_unsigned) {
+		emit_int_to_double(dst_xmm, src, 1);
+		emit_cvtsd2ss(dst_xmm, dst_xmm);
+	}
+	else {
+		emit_cvtsi2ss(dst_xmm, src);
+	}
+}
+
+static void emit_double_to_int(HwReg dst, int src_xmm, int is_unsigned) {
+	if (!is_unsigned) {
+		emit_cvttsd2si(dst, src_xmm);
+		return;
+	}
+	int lbl_const = gen_label();
+	int lbl_big = gen_label();
+	int lbl_done = gen_label();
+	char lbl_name[64];
+	snprintf(lbl_name, sizeof(lbl_name), "f64_u31_%d", lbl_const);
+	emit_inline_real8("f64_u31", lbl_const, 2147483648.0);
+	emit_sub_ri(HW_ESP, 8);
+	emit_movsd_mx(mem_reg(HW_ESP, 0), src_xmm);
+	emit_movsd_xm(2, mem_reg(HW_ESP, 0));
+	emit_add_ri(HW_ESP, 8);
+	emit_movsd_xm(3, mem_sym(lbl_name, 0));
+	emit_ucomisd(2, 3);
+	emit_jcc(CC_AE, lbl_big);
+	emit_cvttsd2si(dst, 2);
+	emit_jmp(lbl_done);
+	emit_label(lbl_big);
+	emit_subsd_xm(2, mem_sym(lbl_name, 0));
+	emit_cvttsd2si(dst, 2);
+	emit_add_ri(dst, 1073741824);
+	emit_add_ri(dst, 1073741824);
+	emit_label(lbl_done);
+}
+
+static void emit_float_to_int(HwReg dst, int src_xmm, int is_unsigned) {
+	if (is_unsigned) {
+		emit_cvtss2sd(2, src_xmm);
+		emit_double_to_int(dst, 2, 1);
+	}
+	else {
+		emit_cvttss2si(dst, src_xmm);
+	}
+}
+
+static void emit_fp_compare(int op, int is_double, HwReg hw_dst) {
+	if (op == TOKEN_LESS || op == TOKEN_LESS_EQUAL) {
+		if (is_double) emit_ucomisd(1, 0);
+		else           emit_ucomiss(1, 0);
+		emit_setcc(op == TOKEN_LESS ? CC_A : CC_AE, hw_dst);
+		emit_movzx_rr(hw_dst, hw_dst, 1);
+	}
+	else if (op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL) {
+		if (is_double) emit_ucomisd(0, 1);
+		else           emit_ucomiss(0, 1);
+		emit_setcc(op == TOKEN_GREATER ? CC_A : CC_AE, hw_dst);
+		emit_movzx_rr(hw_dst, hw_dst, 1);
+	}
+	else {
+		int prev_pin = reg_map[hw_dst];
+		reg_map[hw_dst] = 2;
+		int v_tmp = allocate_register();
+		HwReg hw_tmp = ensure_register_loaded(v_tmp);
+		reg_map[hw_dst] = prev_pin;
+		if (is_double) emit_ucomisd(0, 1);
+		else           emit_ucomiss(0, 1);
+		if (op == TOKEN_EQUAL) {
+			emit_setcc(CC_E, hw_dst);
+			emit_setcc(CC_NP, hw_tmp);
+			emit_and_rr(hw_dst, hw_tmp);
+		}
+		else {
+			emit_setcc(CC_NE, hw_dst);
+			emit_setcc(CC_P, hw_tmp);
+			emit_or_rr(hw_dst, hw_tmp);
+		}
+		emit_movzx_rr(hw_dst, hw_dst, 1);
+		free_register(v_tmp);
+	}
+}
+
+static void emit_fp_is_nonzero(int is_double, HwReg hw_dst, int negate) {
+	if (is_double) emit_xorpd_xx(1, 1);
+	else           emit_xorps_xx(1, 1);
+	emit_fp_compare(negate ? TOKEN_EQUAL : TOKEN_NOT_EQUAL, is_double, hw_dst);
+}
+
+static void emit_fp_branch_zero(int is_double, int target_lbl, int jump_if_zero) {
+	if (is_double) {
+		emit_xorpd_xx(1, 1);
+		emit_ucomisd(0, 1);
+	}
+	else {
+		emit_xorps_xx(1, 1);
+		emit_ucomiss(0, 1);
+	}
+	if (jump_if_zero) {
+		int l_nonzero = gen_label();
+		emit_jcc(CC_P, l_nonzero);
+		emit_jcc(CC_E, target_lbl);
+		emit_label(l_nonzero);
+	}
+	else {
+		emit_jcc(CC_P, target_lbl);
+		emit_jcc(CC_NE, target_lbl);
+	}
+}
 typedef struct { int cond_lbl; int end_lbl; } LoopFrame;
 static LoopFrame loop_stack[32];
 static int loop_stack_top = 0;
@@ -504,7 +656,7 @@ static int emit_subscript_address(ASTNode* node, DataType* out_elem_type) {
 		base = base->left;
 	}
 	if (base->left && base->left->kind == AST_IDENT) {
-		Symbol* sym = lookup_symbol(base->left->name);
+		Symbol* sym = resolve_ident_symbol(base->left);
 		if (sym && sym->type.is_array) {
 			int dim = 0, v_off = -1;
 			compile_array_offset(node, &dim, sym, &v_off);
@@ -595,12 +747,11 @@ static int get_pointer_stride(DataType type) {
 	return 1;
 }
 static int emit_dot_base_address(ASTNode* member_node, int* out_total_offset, DataType* out_type);
-static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
-	ASTNode* target = node->left;
+static int emit_lvalue_address(ASTNode* target, DataType* out_type, const char* op_desc) {
 	int v_addr = -1;
 	DataType val_type = target->type;
 	if (target->kind == AST_IDENT) {
-		Symbol* sym = lookup_symbol(target->name);
+		Symbol* sym = resolve_ident_symbol(target);
 		if (!sym) { fprintf(stderr, "Semantic Error: '%s' undefined.\n", target->name); exit(1); }
 		if (sym->is_register) { fprintf(stderr, "Semantic Error: Address of register '%s'.\n", sym->name); exit(1); }
 		val_type = sym->type;
@@ -633,7 +784,7 @@ static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
 				resolve_member_offset(target, &calc_off, &val_type);
 				ASTNode* root_id = target;
 				while (root_id && root_id->kind == AST_MEMBER_ACCESS) root_id = root_id->left;
-				Symbol* s_sym = (root_id && root_id->kind == AST_IDENT) ? lookup_symbol(root_id->name) : NULL;
+				Symbol* s_sym = (root_id && root_id->kind == AST_IDENT) ? resolve_ident_symbol(root_id) : NULL;
 				v_addr = allocate_register();
 				HwReg hw_addr = ensure_register_loaded(v_addr);
 				if (s_sym && s_sym->is_global_var)
@@ -644,16 +795,26 @@ static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
 		}
 	}
 	else if (target->kind == AST_UNOP && target->op == TOKEN_STAR) {
-		emit_code(target->left);
-		v_addr = target->left->int_val;
+		ASTNode* addr_node = target->left;
+		if (addr_node && addr_node->kind == AST_UNOP && addr_node->op == TOKEN_TYPEDEF) {
+			addr_node = addr_node->left;
+		}
+		emit_code(addr_node);
+		v_addr = addr_node->int_val;
 		if (target->left->type.kind == TYPE_POINTER && target->left->type.base_type != NULL) {
 			val_type = *(target->left->type.base_type);
 		}
 	}
 	else {
-		fprintf(stderr, "Semantic Error: Lvalue required for ++/--.\n");
+		fprintf(stderr, "Semantic Error: Lvalue required for %s.\n", op_desc);
 		exit(1);
 	}
+	if (out_type) *out_type = val_type;
+	return v_addr;
+}
+static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
+	DataType val_type;
+	int v_addr = emit_lvalue_address(node->left, &val_type, "++/--");
 	if (is_double_scalar(val_type)) {
 		HwReg hw_addr = ensure_register_loaded(v_addr);
 		int old_tmp = allocate_double_temp();
@@ -776,9 +937,13 @@ static void emit_cond_branch(ASTNode* cond_expr, int target_lbl, int jump_if_zer
 	emit_code(cond_expr);
 	if (is_double_scalar(cond_expr->type)) {
 		emit_double_load_xmm0(cond_expr->int_val);
-		emit_xorpd_xx(1, 1);
-		emit_ucomisd(0, 1);
-		emit_jcc(jump_if_zero ? CC_E : CC_NE, target_lbl);
+		emit_fp_branch_zero(1, target_lbl, jump_if_zero);
+	}
+	else if (is_float_scalar(cond_expr->type)) {
+		HwReg hw_cond = ensure_register_loaded(cond_expr->int_val);
+		emit_movd_xr(0, hw_cond);
+		free_register(cond_expr->int_val);
+		emit_fp_branch_zero(0, target_lbl, jump_if_zero);
 	}
 	else {
 		HwReg hw_cond = ensure_register_loaded(cond_expr->int_val);
@@ -850,6 +1015,10 @@ void emit_code(ASTNode* node) {
 		spill_base_offset = node->int_val;
 		spill_stack_offset = node->int_val;
 		current_func_cleanup_bytes = node->param_bytes;
+		current_func_ret_type = node->type;
+		if (current_func_ret_type.kind == TYPE_FUNC && current_func_ret_type.base_type) {
+			current_func_ret_type = *(current_func_ret_type.base_type);
+		}
 		int func_exit_lbl = gen_label();
 		node->op = func_exit_lbl;
 		Symbol* fn = lookup_symbol(node->name);
@@ -871,7 +1040,7 @@ void emit_code(ASTNode* node) {
 	}
 
 	case AST_IDENT: {
-		Symbol* sym = lookup_symbol(node->name);
+		Symbol* sym = resolve_ident_symbol(node);
 		if (!sym) { fprintf(stderr, "Semantic Error: '%s' unresolved.\n", node->name); exit(1); }
 		node->type = sym->type;
 		if (sym->type.kind == TYPE_FUNC) {
@@ -955,33 +1124,21 @@ void emit_code(ASTNode* node) {
 		if (node->op == TOKEN_LOGAND || node->op == TOKEN_LOGOR) {
 			int shortcut_label = gen_label();
 			int end_label = gen_label();
-			emit_code(node->left);
-			if (is_double_scalar(node->left->type)) {
-				int v_tmp = allocate_register();
-				HwReg hw_tmp = ensure_register_loaded(v_tmp);
-				emit_double_load_xmm0(node->left->int_val);
-				emit_xorpd_xx(1, 1);
-				emit_ucomisd(0, 1);
-				emit_setcc(CC_NE, hw_tmp);
-				emit_movzx_rr(hw_tmp, hw_tmp, 1);
-				emit_cmp_ri(hw_tmp, 0);
-				free_register(v_tmp);
-			}
-			else {
-				HwReg hw_l = ensure_register_loaded(node->left->int_val);
-				emit_cmp_ri(hw_l, 0);
-				free_register(node->left->int_val);
-			}
-			emit_jcc((node->op == TOKEN_LOGAND) ? CC_E : CC_NE, shortcut_label);
+			int jump_if_zero = (node->op == TOKEN_LOGAND) ? 1 : 0;
+			emit_cond_branch(node->left, shortcut_label, jump_if_zero);
 			int v_out = allocate_register();
 			emit_code(node->right);
 			if (is_double_scalar(node->right->type)) {
 				HwReg hw_out = ensure_register_loaded(v_out);
 				emit_double_load_xmm0(node->right->int_val);
-				emit_xorpd_xx(1, 1);
-				emit_ucomisd(0, 1);
-				emit_setcc(CC_NE, hw_out);
-				emit_movzx_rr(hw_out, hw_out, 1);
+				emit_fp_is_nonzero(1, hw_out, 0);
+			}
+			else if (is_float_scalar(node->right->type)) {
+				HwReg hw_r = ensure_register_loaded(node->right->int_val);
+				emit_movd_xr(0, hw_r);
+				free_register(node->right->int_val);
+				HwReg hw_out = ensure_register_loaded(v_out);
+				emit_fp_is_nonzero(0, hw_out, 0);
 			}
 			else {
 				HwReg hw_out = ensure_register_loaded(v_out);
@@ -1000,6 +1157,7 @@ void emit_code(ASTNode* node) {
 			emit_label(end_label);
 			node->int_val = v_out;
 			node->type.kind = TYPE_INT;
+			node->type.is_unsigned = 0;
 			break;
 		}
 		int is_double = (is_double_scalar(node->left->type) || is_double_scalar(node->right->type) || is_double_scalar(node->type));
@@ -1015,18 +1173,10 @@ void emit_code(ASTNode* node) {
 				node->op == TOKEN_EQUAL || node->op == TOKEN_NOT_EQUAL) {
 				int v = allocate_register();
 				HwReg hw = ensure_register_loaded(v);
-				emit_comisd(0, 1);
-				CondCode cc = CC_E;
-				if (node->op == TOKEN_EQUAL)              cc = CC_E;
-				else if (node->op == TOKEN_NOT_EQUAL)     cc = CC_NE;
-				else if (node->op == TOKEN_LESS)          cc = CC_B;
-				else if (node->op == TOKEN_LESS_EQUAL)    cc = CC_BE;
-				else if (node->op == TOKEN_GREATER)       cc = CC_A;
-				else if (node->op == TOKEN_GREATER_EQUAL) cc = CC_AE;
-				emit_setcc(cc, hw);
-				emit_movzx_rr(hw, hw, 1);
+				emit_fp_compare(node->op, 1, hw);
 				node->int_val = v;
 				node->type.kind = TYPE_INT;
+				node->type.is_unsigned = 0;
 			}
 			else {
 				if (node->op == TOKEN_PLUS)       emit_addsd_xx(0, 1);
@@ -1040,7 +1190,7 @@ void emit_code(ASTNode* node) {
 			}
 			break;
 		}
-		int is_float = (node->left->type.kind == TYPE_FLOAT || node->right->type.kind == TYPE_FLOAT || node->type.kind == TYPE_FLOAT);
+		int is_float = (is_float_scalar(node->left->type) || is_float_scalar(node->right->type) || is_float_scalar(node->type));
 		emit_code(node->left);
 		int vl = node->left->int_val;
 		emit_code(node->right);
@@ -1191,14 +1341,14 @@ void emit_code(ASTNode* node) {
 			}
 		}
 		else {
-			if (node->left->type.kind == TYPE_INT || node->left->type.kind == TYPE_SHORT || node->left->type.kind == TYPE_CHAR) {
-				emit_cvtsi2ss(0, rl);
+			if (is_int_scalar(node->left->type)) {
+				emit_int_to_float(0, rl, node->left->type.is_unsigned);
 			}
 			else {
 				emit_movd_xr(0, rl);
 			}
-			if (node->right->type.kind == TYPE_INT || node->right->type.kind == TYPE_SHORT || node->right->type.kind == TYPE_CHAR) {
-				emit_cvtsi2ss(1, rr);
+			if (is_int_scalar(node->right->type)) {
+				emit_int_to_float(1, rr, node->right->type.is_unsigned);
 			}
 			else {
 				emit_movd_xr(1, rr);
@@ -1207,18 +1357,10 @@ void emit_code(ASTNode* node) {
 			if (node->op == TOKEN_LESS || node->op == TOKEN_GREATER ||
 				node->op == TOKEN_LESS_EQUAL || node->op == TOKEN_GREATER_EQUAL ||
 				node->op == TOKEN_EQUAL || node->op == TOKEN_NOT_EQUAL) {
-				emit_comiss(0, 1);
-				CondCode cc = CC_E;
-				if (node->op == TOKEN_EQUAL)              cc = CC_E;
-				else if (node->op == TOKEN_NOT_EQUAL)     cc = CC_NE;
-				else if (node->op == TOKEN_LESS)          cc = CC_B;
-				else if (node->op == TOKEN_LESS_EQUAL)    cc = CC_BE;
-				else if (node->op == TOKEN_GREATER)       cc = CC_A;
-				else if (node->op == TOKEN_GREATER_EQUAL) cc = CC_AE;
-				emit_setcc(cc, rl);
-				emit_movzx_rr(rl, rl, 1);
+				emit_fp_compare(node->op, 0, rl);
 				node->int_val = vl;
 				node->type.kind = TYPE_INT;
+				node->type.is_unsigned = 0;
 			}
 			else {
 				if (node->op == TOKEN_PLUS)       emit_addss_xx(0, 1);
@@ -1278,7 +1420,7 @@ void emit_code(ASTNode* node) {
 			int v_src = node->right->int_val;
 			int v_dst = -1;
 			if (node->left->kind == AST_IDENT) {
-				Symbol* sym = lookup_symbol(node->left->name);
+				Symbol* sym = resolve_ident_symbol(node->left);
 				if (!sym) {
 					fprintf(stderr, "Backend Error: Struct assignment target '%s' not found.\n", node->left->name);
 					exit(1);
@@ -1319,7 +1461,7 @@ void emit_code(ASTNode* node) {
 					else {
 						ASTNode* root_id = node->left;
 						while (root_id && root_id->kind == AST_MEMBER_ACCESS) root_id = root_id->left;
-						Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? lookup_symbol(root_id->name) : NULL;
+						Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? resolve_ident_symbol(root_id) : NULL;
 						resolve_member_offset(node->left, &calculated_offset, &target_type);
 						v_dst = allocate_register();
 						HwReg hw_dst = ensure_register_loaded(v_dst);
@@ -1350,8 +1492,8 @@ void emit_code(ASTNode* node) {
 		}
 		if (node->left->kind == AST_IDENT && node->right->kind == AST_UNOP && node->right->op == TOKEN_AMP &&
 			node->right->left->kind == AST_IDENT) {
-			Symbol* right_sym = lookup_symbol(node->right->left->name);
-			Symbol* left_sym = lookup_symbol(node->left->name);
+			Symbol* right_sym = resolve_ident_symbol(node->right->left);
+			Symbol* left_sym = resolve_ident_symbol(node->left);
 			if (!right_sym || !left_sym) {
 				fprintf(stderr, "Backend Error: Symbol resolution failure during reference mapping.\n");
 				exit(1);
@@ -1381,7 +1523,7 @@ void emit_code(ASTNode* node) {
 				emit_cvtss2sd(0, 0);
 			}
 			else {
-				emit_cvtsi2sd(0, hw_rv);
+				emit_int_to_double(0, hw_rv, rhs_node->type.is_unsigned);
 			}
 			emit_double_store_xmm0(tmp);
 			free_register(rv);
@@ -1396,24 +1538,23 @@ void emit_code(ASTNode* node) {
 				emit_movd_rx(hw_conv, 0);
 			}
 			else {
-				emit_cvttsd2si(hw_conv, 0);
+				emit_double_to_int(hw_conv, 0, node->left->type.is_unsigned);
 			}
 			rv = v_conv;
 		}
 		else if (!lhs_is_dbl && node->left->type.kind == TYPE_FLOAT && node->left->type.base_type == NULL &&
-			(rhs_node->type.kind == TYPE_INT || rhs_node->type.kind == TYPE_SHORT || rhs_node->type.kind == TYPE_CHAR)) {
+			is_int_scalar(rhs_node->type)) {
 			HwReg hw_rv = ensure_register_loaded(rv);
-			emit_cvtsi2ss(0, hw_rv);
+			emit_int_to_float(0, hw_rv, rhs_node->type.is_unsigned);
 			emit_movd_rx(hw_rv, 0);
 		}
-		else if (!lhs_is_dbl && (node->left->type.kind == TYPE_INT || node->left->type.kind == TYPE_SHORT || node->left->type.kind == TYPE_CHAR) &&
-			node->left->type.base_type == NULL && rhs_node->type.kind == TYPE_FLOAT) {
+		else if (!lhs_is_dbl && is_int_scalar(node->left->type) && is_float_scalar(rhs_node->type)) {
 			HwReg hw_rv = ensure_register_loaded(rv);
 			emit_movd_xr(0, hw_rv);
-			emit_cvttss2si(hw_rv, 0);
+			emit_float_to_int(hw_rv, 0, node->left->type.is_unsigned);
 		}
 		if (node->left->kind == AST_IDENT) {
-			Symbol* sym = lookup_symbol(node->left->name);
+			Symbol* sym = resolve_ident_symbol(node->left);
 			if (!sym) {
 				fprintf(stderr, "\n; Backend Error: Assignment target variable '%s' not found!\n", node->left->name);
 				exit(1);
@@ -1487,7 +1628,7 @@ void emit_code(ASTNode* node) {
 				else {
 					ASTNode* root_id = node->left;
 					while (root_id && root_id->kind == AST_MEMBER_ACCESS) root_id = root_id->left;
-					Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? lookup_symbol(root_id->name) : NULL;
+					Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? resolve_ident_symbol(root_id) : NULL;
 					resolve_member_offset(node->left, &calculated_offset, &target_type);
 					MemAddr addr = (struct_sym && struct_sym->is_global_var)
 						? mem_sym(struct_sym->asm_label, calculated_offset - struct_sym->offset)
@@ -1523,6 +1664,216 @@ void emit_code(ASTNode* node) {
 		node->int_val = rv;
 		break;
 	}
+	case AST_COMPOUND_ASSIGN: {
+		DataType lhs_type;
+		int v_addr = emit_lvalue_address(node->left, &lhs_type, "compound assignment");
+		emit_code(node->right);
+		DataType rhs_type = node->right->type;
+		if (is_double_scalar(lhs_type) || is_double_scalar(rhs_type)) {
+			int off_r = node->right->int_val;
+			if (!is_double_scalar(rhs_type)) {
+				HwReg hw_r = ensure_register_loaded(node->right->int_val);
+				off_r = allocate_double_temp();
+				if (is_float_scalar(rhs_type)) {
+					emit_movd_xr(0, hw_r);
+					emit_cvtss2sd(0, 0);
+				}
+				else {
+					emit_int_to_double(0, hw_r, rhs_type.is_unsigned);
+				}
+				emit_double_store_xmm0(off_r);
+				free_register(node->right->int_val);
+			}
+			HwReg hw_addr = ensure_register_loaded(v_addr);
+			if (is_double_scalar(lhs_type)) {
+				emit_movsd_xm(0, mem_reg(hw_addr, 0));
+			}
+			else if (is_float_scalar(lhs_type)) {
+				emit_movss_xm(0, mem_reg(hw_addr, 0));
+				emit_cvtss2sd(0, 0);
+			}
+			else {
+				reg_map[hw_addr] = 2;
+				int v_l = allocate_register();
+				HwReg hw_l = ensure_register_loaded(v_l);
+				reg_map[hw_addr] = 1;
+				emit_scalar_load_mem(hw_l, lhs_type, mem_reg(hw_addr, 0));
+				emit_int_to_double(0, hw_l, lhs_type.is_unsigned);
+				free_register(v_l);
+			}
+			emit_movsd_xm(1, mem_ebp(-off_r));
+			if (node->op == TOKEN_PLUS)       emit_addsd_xx(0, 1);
+			else if (node->op == TOKEN_MINUS) emit_subsd_xx(0, 1);
+			else if (node->op == TOKEN_STAR)  emit_mulsd_xx(0, 1);
+			else if (node->op == TOKEN_SLASH) emit_divsd_xx(0, 1);
+			hw_addr = ensure_register_loaded(v_addr);
+			if (is_double_scalar(lhs_type)) {
+				int out_tmp = allocate_double_temp();
+				emit_movsd_mx(mem_reg(hw_addr, 0), 0);
+				emit_double_store_xmm0(out_tmp);
+				free_register(v_addr);
+				node->int_val = out_tmp;
+			}
+			else {
+				reg_map[hw_addr] = 2;
+				int v_res = allocate_register();
+				HwReg hw_res = ensure_register_loaded(v_res);
+				reg_map[hw_addr] = 1;
+				if (is_float_scalar(lhs_type)) {
+					emit_cvtsd2ss(0, 0);
+					emit_movd_rx(hw_res, 0);
+				}
+				else {
+					emit_double_to_int(hw_res, 0, lhs_type.is_unsigned);
+				}
+				emit_scalar_store_mem(hw_res, lhs_type, mem_reg(hw_addr, 0));
+				emit_narrow_extend(hw_res, lhs_type);
+				free_register(v_addr);
+				node->int_val = v_res;
+			}
+			node->type = lhs_type;
+			break;
+		}
+		if (is_float_scalar(lhs_type) || is_float_scalar(rhs_type)) {
+			int vr = node->right->int_val;
+			HwReg hw_addr = ensure_register_loaded(v_addr);
+			reg_map[hw_addr] = 2;
+			int v_res = allocate_register();
+			HwReg hw_res = ensure_register_loaded(v_res);
+			reg_map[hw_addr] = 1;
+			emit_scalar_load_mem(hw_res, lhs_type, mem_reg(hw_addr, 0));
+			if (is_int_scalar(lhs_type)) emit_int_to_float(0, hw_res, lhs_type.is_unsigned);
+			else                         emit_movd_xr(0, hw_res);
+			HwReg hw_r = ensure_register_loaded(vr);
+			if (is_int_scalar(rhs_type)) emit_int_to_float(1, hw_r, rhs_type.is_unsigned);
+			else                         emit_movd_xr(1, hw_r);
+			free_register(vr);
+			if (node->op == TOKEN_PLUS)       emit_addss_xx(0, 1);
+			else if (node->op == TOKEN_MINUS) emit_subss_xx(0, 1);
+			else if (node->op == TOKEN_STAR)  emit_mulss_xx(0, 1);
+			else if (node->op == TOKEN_SLASH) emit_divss_xx(0, 1);
+			hw_res = ensure_register_loaded(v_res);
+			if (is_float_scalar(lhs_type)) emit_movd_rx(hw_res, 0);
+			else                           emit_float_to_int(hw_res, 0, lhs_type.is_unsigned);
+			reg_map[hw_res] = 2;
+			hw_addr = ensure_register_loaded(v_addr);
+			reg_map[hw_res] = 1;
+			emit_scalar_store_mem(hw_res, lhs_type, mem_reg(hw_addr, 0));
+			emit_narrow_extend(hw_res, lhs_type);
+			free_register(v_addr);
+			node->int_val = v_res;
+			node->type = lhs_type;
+			break;
+		}
+		int vr = node->right->int_val;
+		HwReg hw_addr = ensure_register_loaded(v_addr);
+		reg_map[hw_addr] = 2;
+		int v_val = allocate_register();
+		HwReg rl = ensure_register_loaded(v_val);
+		reg_map[hw_addr] = 1;
+		emit_scalar_load_mem(rl, lhs_type, mem_reg(hw_addr, 0));
+		reg_map[rl] = 2;
+		HwReg rr = ensure_register_loaded(vr);
+		reg_map[rl] = 1;
+		int lhs_is_ptr = (lhs_type.kind == TYPE_POINTER || lhs_type.base_type != NULL);
+		int lhs_u32 = (lhs_type.is_unsigned && !is_char_scalar(lhs_type) && !is_short_scalar(lhs_type));
+		int rhs_u32 = (rhs_type.is_unsigned && !is_char_scalar(rhs_type) && !is_short_scalar(rhs_type));
+		int is_unsigned = (lhs_u32 || rhs_u32 || lhs_is_ptr);
+		if (node->op == TOKEN_PLUS) {
+			if (lhs_is_ptr) {
+				int stride = get_pointer_stride(lhs_type);
+				if (stride == 4) emit_shl_ri(rr, 2);
+				else if (stride > 1) emit_imul_ri(rr, stride);
+			}
+			emit_add_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_MINUS) {
+			if (lhs_is_ptr) {
+				int stride = get_pointer_stride(lhs_type);
+				if (stride == 4) emit_shl_ri(rr, 2);
+				else if (stride > 1) emit_imul_ri(rr, stride);
+			}
+			emit_sub_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_STAR) {
+			emit_imul_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_AMP) {
+			emit_and_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_BITOR) {
+			emit_or_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_BITXOR) {
+			emit_xor_rr(rl, rr);
+		}
+		else if (node->op == TOKEN_LSHIFT || node->op == TOKEN_RSHIFT) {
+			int is_lshift = (node->op == TOKEN_LSHIFT);
+			int is_logical_rshift = (!is_lshift && lhs_u32);
+			int save_ecx = (hw_owner[1] != -1 && rl != HW_ECX && rr != HW_ECX);
+			if (save_ecx) emit_push_r(HW_ECX);
+			if (rl == HW_ECX) {
+				HwReg tmp_reg = (rr == HW_EAX) ? HW_EDX : HW_EAX;
+				emit_push_r(tmp_reg);
+				emit_mov_rr(tmp_reg, HW_ECX);
+				emit_mov_rr(HW_ECX, rr);
+				if (is_lshift) emit_shl_cl(tmp_reg);
+				else if (is_logical_rshift) emit_shr_cl(tmp_reg);
+				else emit_sar_cl(tmp_reg);
+				emit_mov_rr(HW_ECX, tmp_reg);
+				emit_pop_r(tmp_reg);
+			}
+			else {
+				if (rr != HW_ECX) emit_mov_rr(HW_ECX, rr);
+				if (is_lshift) emit_shl_cl(rl);
+				else if (is_logical_rshift) emit_shr_cl(rl);
+				else emit_sar_cl(rl);
+			}
+			if (save_ecx) emit_pop_r(HW_ECX);
+		}
+		else if (node->op == TOKEN_SLASH || node->op == TOKEN_PERCENT) {
+			int save_eax = (hw_owner[0] != -1 && rl != HW_EAX);
+			int save_edx = (hw_owner[2] != -1 && rl != HW_EDX);
+			if (save_eax) emit_push_r(HW_EAX);
+			if (save_edx) emit_push_r(HW_EDX);
+			if (rl != HW_EAX) emit_mov_rr(HW_EAX, rl);
+			if (is_unsigned) emit_xor_rr(HW_EDX, HW_EDX);
+			else             emit_cdq();
+			if (rr == HW_EAX) {
+				MemAddr m = mem_reg(HW_ESP, save_edx ? 4 : 0);
+				if (is_unsigned) emit_div_m(m);
+				else             emit_idiv_m(m);
+			}
+			else if (rr == HW_EDX) {
+				MemAddr m = mem_reg(HW_ESP, 0);
+				if (is_unsigned) emit_div_m(m);
+				else             emit_idiv_m(m);
+			}
+			else {
+				if (is_unsigned) emit_div_r(rr);
+				else             emit_idiv_r(rr);
+			}
+			if (node->op == TOKEN_SLASH) {
+				if (rl != HW_EAX) emit_mov_rr(rl, HW_EAX);
+			}
+			else {
+				if (rl != HW_EDX) emit_mov_rr(rl, HW_EDX);
+			}
+			if (save_edx) emit_pop_r(HW_EDX);
+			if (save_eax) emit_pop_r(HW_EAX);
+		}
+		free_register(vr);
+		rl = ensure_register_loaded(v_val);
+		reg_map[rl] = 2;
+		hw_addr = ensure_register_loaded(v_addr);
+		reg_map[rl] = 1;
+		emit_scalar_store_mem(rl, lhs_type, mem_reg(hw_addr, 0));
+		emit_narrow_extend(rl, lhs_type);
+		free_register(v_addr);
+		node->int_val = v_val;
+		node->type = lhs_type;
+		break;
+	}
 	case AST_UNOP: {
 		if (node->op == TOKEN_INC || node->op == TOKEN_DEC) {
 			emit_inc_dec(node, node->op == TOKEN_INC, 0);
@@ -1535,7 +1886,7 @@ void emit_code(ASTNode* node) {
 			reg_map[hw_dest] = 2;
 			HwReg hw_l = ensure_register_loaded(node->left->int_val);
 			reg_map[hw_dest] = 1;
-			emit_cvtsi2ss(0, hw_l);
+			emit_int_to_float(0, hw_l, node->left->type.is_unsigned);
 			emit_movd_rx(hw_dest, 0);
 			free_register(node->left->int_val);
 			node->int_val = v_dest;
@@ -1550,7 +1901,7 @@ void emit_code(ASTNode* node) {
 				emit_cvtss2sd(0, 0);
 			}
 			else {
-				emit_cvtsi2sd(0, hw_l);
+				emit_int_to_double(0, hw_l, node->left->type.is_unsigned);
 			}
 			free_register(node->left->int_val);
 			emit_double_store_xmm0(out_tmp);
@@ -1559,7 +1910,7 @@ void emit_code(ASTNode* node) {
 		}
 		if (node->op == TOKEN_AMP) {
 			if (node->left->kind == AST_IDENT) {
-				Symbol* sym = lookup_symbol(node->left->name);
+				Symbol* sym = resolve_ident_symbol(node->left);
 				if (!sym) { fprintf(stderr, "Semantic Error: %s undefined.\n", node->left->name); exit(1); }
 				if (sym->is_register) {
 					fprintf(stderr, "Semantic Error: Address of register variable '%s' requested.\n", sym->name);
@@ -1599,7 +1950,7 @@ void emit_code(ASTNode* node) {
 						HwReg hw = ensure_register_loaded(v);
 						ASTNode* root_id = node->left;
 						while (root_id && root_id->kind == AST_MEMBER_ACCESS) root_id = root_id->left;
-						Symbol* s_sym = (root_id && root_id->kind == AST_IDENT) ? lookup_symbol(root_id->name) : NULL;
+						Symbol* s_sym = (root_id && root_id->kind == AST_IDENT) ? resolve_ident_symbol(root_id) : NULL;
 						if (s_sym && s_sym->is_global_var)
 							emit_lea_rm(hw, mem_sym(s_sym->asm_label, calc_off - s_sym->offset));
 						else
@@ -1634,7 +1985,7 @@ void emit_code(ASTNode* node) {
 						emit_cvtss2sd(0, 0);
 					}
 					else {
-						emit_cvtsi2sd(0, hw_l);
+						emit_int_to_double(0, hw_l, node->left->type.is_unsigned);
 					}
 					free_register(vl);
 					emit_double_store_xmm0(out_tmp);
@@ -1651,7 +2002,7 @@ void emit_code(ASTNode* node) {
 					emit_movd_rx(hw_dest, 0);
 				}
 				else {
-					emit_cvttsd2si(hw_dest, 0);
+					emit_double_to_int(hw_dest, 0, node->type.is_unsigned);
 					if (to_type == TYPE_CHAR) {
 						if (node->type.is_unsigned) emit_movzx_rr(hw_dest, hw_dest, 1);
 						else                       emit_movsx_rr(hw_dest, hw_dest, 1);
@@ -1666,12 +2017,12 @@ void emit_code(ASTNode* node) {
 			}
 			HwReg hw_l = ensure_register_loaded(vl);
 			if ((from_type == TYPE_INT || from_type == TYPE_SHORT || from_type == TYPE_CHAR) && to_type == TYPE_FLOAT) {
-				emit_cvtsi2ss(0, hw_l);
+				emit_int_to_float(0, hw_l, node->left->type.is_unsigned);
 				emit_movd_rx(hw_l, 0);
 			}
 			else if (from_type == TYPE_FLOAT && (to_type == TYPE_INT || to_type == TYPE_SHORT || to_type == TYPE_CHAR)) {
 				emit_movd_xr(0, hw_l);
-				emit_cvttss2si(hw_l, 0);
+				emit_float_to_int(hw_l, 0, node->type.is_unsigned);
 			}
 			if (to_type == TYPE_CHAR && !target_is_pointer_cast) {
 				if (node->type.is_unsigned) emit_movzx_rr(hw_l, hw_l, 1);
@@ -1742,11 +2093,14 @@ void emit_code(ASTNode* node) {
 				int v = allocate_register();
 				HwReg hw = ensure_register_loaded(v);
 				emit_double_load_xmm0(vl);
-				emit_xorpd_xx(1, 1);
-				emit_ucomisd(0, 1);
-				emit_setcc(CC_E, hw);
-				emit_movzx_rr(hw, hw, 1);
+				emit_fp_is_nonzero(1, hw, 1);
 				node->int_val = v;
+			}
+			else if (is_float_scalar(node->left->type)) {
+				HwReg hw_l = ensure_register_loaded(vl);
+				emit_movd_xr(0, hw_l);
+				emit_fp_is_nonzero(0, hw_l, 1);
+				node->int_val = vl;
 			}
 			else {
 				HwReg hw_l = ensure_register_loaded(vl);
@@ -1755,6 +2109,8 @@ void emit_code(ASTNode* node) {
 				emit_movzx_rr(hw_l, hw_l, 1);
 				node->int_val = vl;
 			}
+			node->type.kind = TYPE_INT;
+			node->type.is_unsigned = 0;
 		}
 		else if (node->op == TOKEN_BITNOT) {
 			HwReg hw_l = ensure_register_loaded(vl);
@@ -1782,8 +2138,9 @@ void emit_code(ASTNode* node) {
 		while (s) {
 			emit_code(s);
 			if (s->kind == AST_CALL || s->kind == AST_BINOP || s->kind == AST_LITERAL ||
-				s->kind == AST_IDENT || s->kind == AST_ASSIGN || s->kind == AST_UNOP ||
-				s->kind == AST_POST_INC || s->kind == AST_POST_DEC || s->kind == AST_TERNARY) {
+				s->kind == AST_IDENT || s->kind == AST_ASSIGN || s->kind == AST_COMPOUND_ASSIGN ||
+				s->kind == AST_UNOP || s->kind == AST_POST_INC || s->kind == AST_POST_DEC ||
+				s->kind == AST_TERNARY) {
 				free_expr_result(s);
 			}
 			reset_register_pool();
@@ -1894,21 +2251,72 @@ void emit_code(ASTNode* node) {
 				}
 				free_register(node->left->int_val);
 			}
-			else if (is_double_scalar(node->left->type)) {
-				emit_fld_m64(mem_ebp(-node->left->int_val));
+			else if (is_double_scalar(current_func_ret_type)) {
+				if (is_double_scalar(node->left->type)) {
+					emit_fld_m64(mem_ebp(-node->left->int_val));
+				}
+				else {
+					HwReg hw_val = ensure_register_loaded(node->left->int_val);
+					if (is_float_scalar(node->left->type)) {
+						emit_movd_xr(0, hw_val);
+						emit_cvtss2sd(0, 0);
+					}
+					else {
+						emit_int_to_double(0, hw_val, node->left->type.is_unsigned);
+					}
+					emit_sub_ri(HW_ESP, 8);
+					emit_movsd_mx(mem_reg(HW_ESP, 0), 0);
+					emit_fld_m64(mem_reg(HW_ESP, 0));
+					emit_add_ri(HW_ESP, 8);
+					free_register(node->left->int_val);
+				}
 			}
-			else if (node->left->type.kind == TYPE_FLOAT && node->left->type.base_type == NULL) {
-				HwReg hw_val = ensure_register_loaded(node->left->int_val);
-				emit_sub_ri(HW_ESP, 4);
-				emit_mov_mr(mem_reg(HW_ESP, 0), hw_val, 4);
-				emit_fld_m32(mem_reg(HW_ESP, 0));
-				emit_add_ri(HW_ESP, 4);
-				free_register(node->left->int_val);
+			else if (is_float_scalar(current_func_ret_type)) {
+				if (is_double_scalar(node->left->type)) {
+					emit_double_load_xmm0(node->left->int_val);
+					emit_cvtsd2ss(0, 0);
+					emit_movd_rx(HW_EAX, 0);
+					emit_sub_ri(HW_ESP, 4);
+					emit_mov_mr(mem_reg(HW_ESP, 0), HW_EAX, 4);
+					emit_fld_m32(mem_reg(HW_ESP, 0));
+					emit_add_ri(HW_ESP, 4);
+				}
+				else if (is_float_scalar(node->left->type)) {
+					HwReg hw_val = ensure_register_loaded(node->left->int_val);
+					emit_sub_ri(HW_ESP, 4);
+					emit_mov_mr(mem_reg(HW_ESP, 0), hw_val, 4);
+					emit_fld_m32(mem_reg(HW_ESP, 0));
+					emit_add_ri(HW_ESP, 4);
+					free_register(node->left->int_val);
+				}
+				else {
+					HwReg hw_val = ensure_register_loaded(node->left->int_val);
+					emit_int_to_float(0, hw_val, node->left->type.is_unsigned);
+					emit_movd_rx(HW_EAX, 0);
+					emit_sub_ri(HW_ESP, 4);
+					emit_mov_mr(mem_reg(HW_ESP, 0), HW_EAX, 4);
+					emit_fld_m32(mem_reg(HW_ESP, 0));
+					emit_add_ri(HW_ESP, 4);
+					free_register(node->left->int_val);
+				}
 			}
 			else {
-				HwReg hw_val = ensure_register_loaded(node->left->int_val);
-				if (hw_val != HW_EAX) emit_mov_rr(HW_EAX, hw_val);
-				free_register(node->left->int_val);
+				if (is_double_scalar(node->left->type)) {
+					emit_double_load_xmm0(node->left->int_val);
+					emit_double_to_int(HW_EAX, 0, current_func_ret_type.is_unsigned);
+				}
+				else if (is_float_scalar(node->left->type)) {
+					HwReg hw_val = ensure_register_loaded(node->left->int_val);
+					emit_movd_xr(0, hw_val);
+					emit_float_to_int(HW_EAX, 0, current_func_ret_type.is_unsigned);
+					free_register(node->left->int_val);
+				}
+				else {
+					HwReg hw_val = ensure_register_loaded(node->left->int_val);
+					if (hw_val != HW_EAX) emit_mov_rr(HW_EAX, hw_val);
+					free_register(node->left->int_val);
+				}
+				emit_narrow_extend(HW_EAX, current_func_ret_type);
 			}
 		}
 		emit_func_epilogue_ret(current_func_cleanup_bytes);
@@ -1932,19 +2340,34 @@ void emit_code(ASTNode* node) {
 				reg_map[i] = 0;
 			}
 		}
-		Symbol* callee_sym = (!node->is_indirect) ? lookup_symbol(node->name) : NULL;
-		int promote_float_to_double = (!callee_sym || callee_sym->is_variadic);
+		Symbol* callee_sym = (!node->is_indirect) ? resolve_ident_symbol(node) : NULL;
+		DataType callee_type;
+		int has_callee_type = 0;
+		memset(&callee_type, 0, sizeof(callee_type));
+		if (!node->is_indirect && callee_sym) {
+			callee_type = callee_sym->type;
+			has_callee_type = 1;
+		}
+		else if (node->is_indirect && node->right) {
+			DataType t = node->right->type;
+			while (t.kind == TYPE_POINTER && t.base_type) t = *(t.base_type);
+			callee_type = t;
+			has_callee_type = 1;
+		}
 		int total_stack_bytes = 0;
 		for (int i = count - 1; i >= 0; i--) {
 			ASTNode* curr_arg = args_array[i];
 			emit_code(curr_arg);
 			DataType arg_type = curr_arg->type;
 			if (curr_arg->kind == AST_IDENT) {
-				Symbol* sym = lookup_symbol(curr_arg->name);
+				Symbol* sym = resolve_ident_symbol(curr_arg);
 				if (sym) arg_type = sym->type;
 			}
 			DataTypeKind arg_kind = arg_type.kind;
 			int arg_is_ptr = (arg_type.base_type != NULL || arg_type.is_array);
+			int has_fixed_param = (has_callee_type && callee_type.kind == TYPE_FUNC &&
+				callee_type.has_prototype && i < callee_type.param_count &&
+				callee_type.param_types != NULL);
 
 			if (!arg_is_ptr && (arg_kind == TYPE_STRUCT || arg_kind == TYPE_UNION)) {
 				int sz = get_type_size(arg_type);
@@ -1964,13 +2387,85 @@ void emit_code(ASTNode* node) {
 				total_stack_bytes += aligned_sz;
 				free_register(curr_arg->int_val);
 			}
+			else if (has_fixed_param) {
+				DataType param_type = callee_type.param_types[i];
+				if (is_double_scalar(param_type)) {
+					if (arg_kind == TYPE_DOUBLE && !arg_is_ptr) {
+						emit_double_load_xmm0(curr_arg->int_val);
+					}
+					else if (arg_kind == TYPE_FLOAT && !arg_is_ptr) {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_movd_xr(0, hw_val);
+						emit_cvtss2sd(0, 0);
+						free_register(curr_arg->int_val);
+					}
+					else {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_int_to_double(0, hw_val, arg_type.is_unsigned);
+						free_register(curr_arg->int_val);
+					}
+					emit_sub_ri(HW_ESP, 8);
+					emit_movsd_mx(mem_reg(HW_ESP, 0), 0);
+					total_stack_bytes += 8;
+				}
+				else if (is_float_scalar(param_type)) {
+					if (arg_kind == TYPE_DOUBLE && !arg_is_ptr) {
+						int v_tmp = allocate_register();
+						HwReg hw_tmp = ensure_register_loaded(v_tmp);
+						emit_double_load_xmm0(curr_arg->int_val);
+						emit_cvtsd2ss(0, 0);
+						emit_movd_rx(hw_tmp, 0);
+						emit_push_r(hw_tmp);
+						free_register(v_tmp);
+					}
+					else if (arg_kind == TYPE_FLOAT && !arg_is_ptr) {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_push_r(hw_val);
+						free_register(curr_arg->int_val);
+					}
+					else {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_int_to_float(0, hw_val, arg_type.is_unsigned);
+						emit_movd_rx(hw_val, 0);
+						emit_push_r(hw_val);
+						free_register(curr_arg->int_val);
+					}
+					total_stack_bytes += 4;
+				}
+				else {
+					if (arg_kind == TYPE_DOUBLE && !arg_is_ptr) {
+						int v_tmp = allocate_register();
+						HwReg hw_tmp = ensure_register_loaded(v_tmp);
+						emit_double_load_xmm0(curr_arg->int_val);
+						emit_double_to_int(hw_tmp, 0, param_type.is_unsigned);
+						emit_narrow_extend(hw_tmp, param_type);
+						emit_push_r(hw_tmp);
+						free_register(v_tmp);
+					}
+					else if (arg_kind == TYPE_FLOAT && !arg_is_ptr) {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_movd_xr(0, hw_val);
+						emit_float_to_int(hw_val, 0, param_type.is_unsigned);
+						emit_narrow_extend(hw_val, param_type);
+						emit_push_r(hw_val);
+						free_register(curr_arg->int_val);
+					}
+					else {
+						HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
+						emit_narrow_extend(hw_val, param_type);
+						emit_push_r(hw_val);
+						free_register(curr_arg->int_val);
+					}
+					total_stack_bytes += 4;
+				}
+			}
 			else if (arg_kind == TYPE_DOUBLE && !arg_is_ptr) {
 				emit_double_load_xmm0(curr_arg->int_val);
 				emit_sub_ri(HW_ESP, 8);
 				emit_movsd_mx(mem_reg(HW_ESP, 0), 0);
 				total_stack_bytes += 8;
 			}
-			else if (arg_kind == TYPE_FLOAT && !arg_is_ptr && promote_float_to_double) {
+			else if (arg_kind == TYPE_FLOAT && !arg_is_ptr) {
 				HwReg hw_val = ensure_register_loaded(curr_arg->int_val);
 				emit_movd_xr(0, hw_val);
 				emit_cvtss2sd(0, 0);
@@ -2157,7 +2652,7 @@ void emit_code(ASTNode* node) {
 			else {
 				ASTNode* root_id = node;
 				while (root_id && root_id->kind == AST_MEMBER_ACCESS) root_id = root_id->left;
-				Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? lookup_symbol(root_id->name) : NULL;
+				Symbol* struct_sym = (root_id && root_id->kind == AST_IDENT) ? resolve_ident_symbol(root_id) : NULL;
 				resolve_member_offset(node, &calculated_offset, &target_type);
 				MemAddr addr = (struct_sym && struct_sym->is_global_var)
 					? mem_sym(struct_sym->asm_label, calculated_offset - struct_sym->offset)
@@ -2205,9 +2700,9 @@ void emit_code(ASTNode* node) {
 			emit_code(node->left);
 			if (node->left->kind == AST_CALL || node->left->kind == AST_BINOP ||
 				node->left->kind == AST_LITERAL || node->left->kind == AST_IDENT ||
-				node->left->kind == AST_ASSIGN || node->left->kind == AST_UNOP ||
-				node->left->kind == AST_POST_INC || node->left->kind == AST_POST_DEC ||
-				node->left->kind == AST_TERNARY) {
+				node->left->kind == AST_ASSIGN || node->left->kind == AST_COMPOUND_ASSIGN ||
+				node->left->kind == AST_UNOP || node->left->kind == AST_POST_INC ||
+				node->left->kind == AST_POST_DEC || node->left->kind == AST_TERNARY) {
 				free_expr_result(node->left);
 			}
 		}

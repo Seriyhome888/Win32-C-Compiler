@@ -87,17 +87,19 @@ Token next_token(void) {
 			int next_ch = fgetc(src_file);
 
 			if (next_ch == '*') { // Block Comment /* */
+				int closed = 0;
 				ch = fgetc(src_file);
 				while (ch != EOF) {
+					if (ch == '\n') lexer_line++;
 					if (ch == '*') {
 						ch = fgetc(src_file);
-						if (ch == '/') { ch = fgetc(src_file); break; }
+						if (ch == '/') { closed = 1; ch = fgetc(src_file); break; }
 					}
 					else {
 						ch = fgetc(src_file);
 					}
 				}
-				if (ch == EOF) { // Fix: Prevent infinite loop if comment is unclosed
+				if (!closed) {
 					fprintf(stderr, "Lexical Error: Unexpected EOF inside block comment.\n");
 					exit(1);
 				}
@@ -230,6 +232,7 @@ Token next_token(void) {
 				tok.lexeme[i] = '\0';
 				tok.type = TOKEN_INT_LIT;
 				tok.int_val = (int)uval;
+				tok.is_unsigned = (has_u || uval > 0x7FFFFFFFu) ? 1 : 0;
 				return tok;
 			}
 		}
@@ -275,7 +278,7 @@ Token next_token(void) {
 		if (is_float) {
 			tok.lexeme[i] = '\0';
 			tok.float_val = atof(tok.lexeme);
-			tok.type = TOKEN_DOUBLE; // C89 default for unsuffixed float literals is double
+			tok.type = TOKEN_DOUBLE_LIT; // C89 default for unsuffixed float literals is double
 
 			// Consume optional C89 floating suffix: f, F (32-bit float), l, L (long double -> double)
 			if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L') {
@@ -323,6 +326,7 @@ Token next_token(void) {
 
 		tok.type = TOKEN_INT_LIT;
 		tok.int_val = (int)uval;
+		tok.is_unsigned = (has_u || uval > 0x7FFFFFFFu) ? 1 : 0;
 		return tok;
 	}
 
@@ -487,6 +491,7 @@ Token peek_next_token(void) {
 	// 1. Snapshot the complete active state of the lexer stream
 	long original_file_pos = ftell(src_file);
 	int original_ch = ch;
+	int original_line = lexer_line;
 
 	// 2. Extract the true next token using your existing lexer pipeline
 	Token peeked_token = next_token();
@@ -494,6 +499,7 @@ Token peek_next_token(void) {
 	// 3. Perfectly restore the structural stream state back to the snapshot point
 	fseek(src_file, original_file_pos, SEEK_SET);
 	ch = original_ch;
+	lexer_line = original_line;
 
 	// 4. Return the captured token frame safely to the parser
 	return peeked_token;

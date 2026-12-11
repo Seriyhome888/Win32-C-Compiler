@@ -61,7 +61,7 @@ static int parse_const_scalar_init(int* out_int, double* out_float) {
 		match(TOKEN_INT_LIT);
 		return 1;
 	}
-	if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE) {
+	if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE_LIT) {
 		TokenType lit_tok = cur_tok.type;
 		*out_float = sign * cur_tok.float_val;
 		*out_int = (int)(*out_float);
@@ -589,31 +589,80 @@ static DataType make_func_returning(DataType ret_type) {
 	return fn;
 }
 
-// Consumes "(param_types...)" in a function pointer signature
-static void skip_func_ptr_params(void) {
+// Parses "(param_types...)" in a function pointer or block-scope prototype signature
+static void parse_func_ptr_params(DataType** out_params, int* out_count, int* out_has_proto, int* out_is_variadic) {
+	DataType p_buf[32];
+	int p_cnt = 0;
+	int has_proto = 0;
+	int is_var = 0;
 	match(TOKEN_LPAREN);
-	if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN) {
+	if (cur_tok.type == TOKEN_RPAREN) {
+		match(TOKEN_RPAREN);
+	}
+	else if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN) {
+		has_proto = 1;
 		match(TOKEN_VOID);
 		match(TOKEN_RPAREN);
-		return;
 	}
-	while (cur_tok.type != TOKEN_RPAREN && cur_tok.type != TOKEN_EOF) {
-		if (cur_tok.type == TOKEN_ELLIPSIS) {
-			match(TOKEN_ELLIPSIS);
-			break;
+	else {
+		has_proto = 1;
+		while (cur_tok.type != TOKEN_RPAREN && cur_tok.type != TOKEN_EOF) {
+			if (cur_tok.type == TOKEN_ELLIPSIS) {
+				is_var = 1;
+				match(TOKEN_ELLIPSIS);
+				break;
+			}
+			if (cur_tok.type == TOKEN_REGISTER) match(TOKEN_REGISTER);
+			DataType pt = parse_base_type();
+			while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST || cur_tok.type == TOKEN_VOLATILE) {
+				if (cur_tok.type == TOKEN_STAR) {
+					match(TOKEN_STAR);
+					pt = make_pointer_to(pt);
+				}
+				else {
+					match(cur_tok.type);
+				}
+			}
+			if (cur_tok.type == TOKEN_IDENT) match(TOKEN_IDENT);
+			while (cur_tok.type == TOKEN_LBRACKET) {
+				match(TOKEN_LBRACKET);
+				pt.is_array = 1;
+				if (cur_tok.type != TOKEN_RBRACKET) pt.dimensions[pt.dim_count++] = parse_array_bound();
+				else pt.dimensions[pt.dim_count++] = 0;
+				match(TOKEN_RBRACKET);
+			}
+			if (pt.is_array) {
+				if (pt.dim_count > 1) {
+					for (int d = 0; d < pt.dim_count - 1; d++) pt.dimensions[d] = pt.dimensions[d + 1];
+					pt.dim_count--;
+				}
+				else {
+					pt.is_array = 0;
+					pt.dim_count = 0;
+				}
+				pt = make_pointer_to(pt);
+			}
+			if (p_cnt < 32) {
+				p_buf[p_cnt++] = pt;
+			}
+			if (cur_tok.type == TOKEN_COMMA) match(TOKEN_COMMA);
 		}
-		if (cur_tok.type == TOKEN_REGISTER) match(TOKEN_REGISTER);
-		parse_base_type();
-		while (cur_tok.type == TOKEN_STAR) match(TOKEN_STAR);
-		if (cur_tok.type == TOKEN_IDENT) match(TOKEN_IDENT);
-		while (cur_tok.type == TOKEN_LBRACKET) {
-			match(TOKEN_LBRACKET);
-			if (cur_tok.type == TOKEN_INT_LIT) match(TOKEN_INT_LIT);
-			match(TOKEN_RBRACKET);
-		}
-		if (cur_tok.type == TOKEN_COMMA) match(TOKEN_COMMA);
+		match(TOKEN_RPAREN);
 	}
-	match(TOKEN_RPAREN);
+	if (out_has_proto) *out_has_proto = has_proto;
+	if (out_count) *out_count = p_cnt;
+	if (out_is_variadic) *out_is_variadic = is_var;
+	if (out_params) {
+		if (p_cnt > 0) {
+			DataType* arr = (DataType*)calloc((size_t)p_cnt, sizeof(DataType));
+			if (!arr) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
+			memcpy(arr, p_buf, sizeof(DataType) * (size_t)p_cnt);
+			*out_params = arr;
+		}
+		else {
+			*out_params = NULL;
+		}
+	}
 }
 
 static int parse_const_array_expr(void);
@@ -725,6 +774,7 @@ static DataType parse_declarator(DataType base_type, char* out_name, int* out_is
 
 		DataType full_type = make_func_returning(base_type);
 		full_type.is_stdcall = fp_stdcall;
+		parse_func_ptr_params(&full_type.param_types, &full_type.param_count, &full_type.has_prototype, NULL);
 		for (int i = 0; i < ptr_depth; i++) {
 			full_type = make_pointer_to(full_type);
 		}
@@ -734,7 +784,6 @@ static DataType parse_declarator(DataType base_type, char* out_name, int* out_is
 			for (int i = 0; i < arr_count; i++) full_type.dimensions[i] = arr_dims[i];
 		}
 
-		skip_func_ptr_params();
 		return full_type;
 	}
 
@@ -767,11 +816,11 @@ static DataType parse_abstract_declarator(DataType base_type) {
 		match(TOKEN_RPAREN);
 
 		DataType full_type = make_func_returning(base_type);
+		parse_func_ptr_params(&full_type.param_types, &full_type.param_count, &full_type.has_prototype, NULL);
 		for (int i = 0; i < ptr_depth; i++) {
 			full_type = make_pointer_to(full_type);
 		}
 
-		skip_func_ptr_params();
 		return full_type;
 	}
 
@@ -831,18 +880,27 @@ void enter_scope(void) {
 }
 
 void exit_scope(void) {
-	// DO NOT free the symbols here! Codegen still needs them!
-	// Just step back up a scope level layer.
+	// Keep symbols allocated for codegen (referenced via ASTNode.sym),
+	// but hide declarations from the exited block so sibling blocks never collide.
+	Symbol* s = sym_table;
+	while (s) {
+		if (s->scope_level == current_scope_level && current_scope_level > 0 &&
+			(s->is_local || s->is_static || s->is_enum_const || s->is_typedef)) {
+			s->is_hidden = 1;
+		}
+		s = s->next;
+	}
 	current_scope_level--;
 }
 
-// Only clear out localized stack variables, keeping function names alive!
+// Only clear out localized stack variables, keeping globals, statics, and functions alive!
 void clear_local_symbols(void) {
 	Symbol* current = sym_table;
 	Symbol* prev = NULL;
 
 	while (current) {
-		if (current->is_local == 1 && !current->is_typedef) {
+		if ((current->is_local == 1 && !current->is_typedef) ||
+			(current->is_hidden == 1 && !current->is_global_var)) {
 			// Unlink and free local variable tracker
 			Symbol* to_free = current;
 			if (prev == NULL) {
@@ -861,7 +919,6 @@ void clear_local_symbols(void) {
 	}
 }
 
-// Define the state tracking flag inside parser.c as well if needed, or rely on extern
 Symbol* lookup_symbol(const char* name) {
 	Symbol* sym = sym_table;
 	Symbol* best_match = NULL;
@@ -869,19 +926,12 @@ Symbol* lookup_symbol(const char* name) {
 	while (sym) {
 		if (strcmp(sym->name, name) == 0) {
 			if (is_codegen_phase) {
-				// DURING CODE GENERATION:
-				// Local variables are safely retained but current_scope_level is 0.
-				// We want to grab the most local variant available (highest scope_level).
 				if (best_match == NULL || sym->scope_level > best_match->scope_level) {
 					best_match = sym;
 				}
 			}
 			else {
-				// DURING PARSING PHASE:
-				// The variable must belong to an accessible outer scope layer 
-				// relative to where the parser is currently positioned.
-				if (sym->scope_level <= current_scope_level) {
-					// Always prioritize the inner-most nested definition (highest scope_level)
+				if (!sym->is_hidden && sym->scope_level <= current_scope_level) {
 					if (best_match == NULL || sym->scope_level > best_match->scope_level) {
 						best_match = sym;
 					}
@@ -915,6 +965,7 @@ ASTNode* parse_primary(void) {
 	ASTNode* n;
 	if (cur_tok.type == TOKEN_INT_LIT) {
 		n = create_node(AST_LITERAL); n->type.kind = TYPE_INT;
+		n->type.is_unsigned = cur_tok.is_unsigned;
 		n->int_val = cur_tok.int_val; match(TOKEN_INT_LIT); return n;
 	}
 	if (cur_tok.type == TOKEN_FLOAT_LIT) {
@@ -927,9 +978,9 @@ ASTNode* parse_primary(void) {
 		n->int_val = cur_tok.int_val;
 		match(TOKEN_STRING); return n;
 	}
-	if (cur_tok.type == TOKEN_DOUBLE) {
+	if (cur_tok.type == TOKEN_DOUBLE_LIT) {
 		n = create_node(AST_LITERAL); n->type.kind = TYPE_DOUBLE;
-		n->float_val = cur_tok.float_val; match(TOKEN_DOUBLE); return n;
+		n->float_val = cur_tok.float_val; match(TOKEN_DOUBLE_LIT); return n;
 	}
 
 	if (cur_tok.type == TOKEN_IDENT) {
@@ -947,6 +998,7 @@ ASTNode* parse_primary(void) {
 
 		n = create_node(AST_IDENT);
 		strcpy(n->name, name);
+		n->sym = sym;
 		if (sym) {
 			n->type = sym->type;
 		}
@@ -980,7 +1032,7 @@ ASTNode* parse_postfix(void) {
 			}
 
 			// Direct call to a declared function symbol vs. indirect call through a pointer/expression
-			Symbol* fn_sym = (callee->kind == AST_IDENT) ? lookup_symbol(callee->name) : NULL;
+			Symbol* fn_sym = (callee->kind == AST_IDENT) ? (callee->sym ? callee->sym : lookup_symbol(callee->name)) : NULL;
 			if (fn_sym && fn_sym->type.kind == TYPE_FUNC) {
 				call->is_indirect = 0;
 				strcpy(call->name, callee->name);
@@ -1118,7 +1170,7 @@ ASTNode* parse_unary(void) {
 			}
 			// If it's a plain variable identifier, pull details from the symbol table
 			else if (expr_node->kind == AST_IDENT) {
-				Symbol* sym = lookup_symbol(expr_node->name);
+				Symbol* sym = expr_node->sym ? expr_node->sym : lookup_symbol(expr_node->name);
 				if (sym) {
 					size_result = get_type_size(sym->type);
 				}
@@ -1265,8 +1317,7 @@ ASTNode* parse_shift(void) {
 ASTNode* parse_relational(void) {
 	ASTNode* n = parse_shift();
 	while (cur_tok.type == TOKEN_LESS || cur_tok.type == TOKEN_GREATER ||
-		cur_tok.type == TOKEN_LESS_EQUAL || cur_tok.type == TOKEN_GREATER_EQUAL ||
-		cur_tok.type == TOKEN_EQUAL || cur_tok.type == TOKEN_NOT_EQUAL) {
+		cur_tok.type == TOKEN_LESS_EQUAL || cur_tok.type == TOKEN_GREATER_EQUAL) {
 		ASTNode* parent = create_node(AST_BINOP);
 		parent->op = cur_tok.type;
 		parent->left = n;
@@ -1283,14 +1334,33 @@ ASTNode* parse_relational(void) {
 	return n;
 }
 
-ASTNode* parse_bit_and(void) {
+ASTNode* parse_equality(void) {
 	ASTNode* n = parse_relational();
+	while (cur_tok.type == TOKEN_EQUAL || cur_tok.type == TOKEN_NOT_EQUAL) {
+		ASTNode* parent = create_node(AST_BINOP);
+		parent->op = cur_tok.type;
+		parent->left = n;
+		match(cur_tok.type);
+		parent->right = parse_relational();
+
+		if (parent->left->type.kind == TYPE_DOUBLE || parent->right->type.kind == TYPE_DOUBLE ||
+			parent->left->type.kind == TYPE_FLOAT || parent->right->type.kind == TYPE_FLOAT) {
+			promote_binary_types(&parent->left, &parent->right);
+		}
+		parent->type.kind = TYPE_INT;
+		n = parent;
+	}
+	return n;
+}
+
+ASTNode* parse_bit_and(void) {
+	ASTNode* n = parse_equality();
 	while (cur_tok.type == TOKEN_AMP) {
 		ASTNode* parent = create_node(AST_BINOP);
 		parent->op = TOKEN_AMP;
 		parent->left = n;
 		match(TOKEN_AMP);
-		parent->right = parse_relational();
+		parent->right = parse_equality();
 		parent->type.kind = TYPE_INT;
 		n = parent;
 	}
@@ -1402,49 +1472,32 @@ ASTNode* parse_expr(void) {
 		match(op_type);
 
 		ASTNode* right_expr = parse_expr();
-		ASTNode* assignment_node = create_node(AST_ASSIGN);
-		assignment_node->left = n;
 
 		if (op_type == TOKEN_ASSIGN) {
+			ASTNode* assignment_node = create_node(AST_ASSIGN);
+			assignment_node->left = n;
 			assignment_node->right = right_expr;
+			assignment_node->type = n->type;
+			n = assignment_node;
 		}
 		else {
-			ASTNode* math_node = create_node(AST_BINOP);
+			ASTNode* compound_node = create_node(AST_COMPOUND_ASSIGN);
+			if (op_type == TOKEN_ADD_ASSIGN) compound_node->op = TOKEN_PLUS;
+			else if (op_type == TOKEN_SUB_ASSIGN) compound_node->op = TOKEN_MINUS;
+			else if (op_type == TOKEN_MUL_ASSIGN) compound_node->op = TOKEN_STAR;
+			else if (op_type == TOKEN_DIV_ASSIGN) compound_node->op = TOKEN_SLASH;
+			else if (op_type == TOKEN_MOD_ASSIGN) compound_node->op = TOKEN_PERCENT;
+			else if (op_type == TOKEN_AND_ASSIGN) compound_node->op = TOKEN_AMP;
+			else if (op_type == TOKEN_OR_ASSIGN) compound_node->op = TOKEN_BITOR;
+			else if (op_type == TOKEN_XOR_ASSIGN) compound_node->op = TOKEN_BITXOR;
+			else if (op_type == TOKEN_LSHIFT_ASSIGN) compound_node->op = TOKEN_LSHIFT;
+			else if (op_type == TOKEN_RSHIFT_ASSIGN) compound_node->op = TOKEN_RSHIFT;
 
-			if (op_type == TOKEN_ADD_ASSIGN) math_node->op = TOKEN_PLUS;
-			else if (op_type == TOKEN_SUB_ASSIGN) math_node->op = TOKEN_MINUS;
-			else if (op_type == TOKEN_MUL_ASSIGN) math_node->op = TOKEN_STAR;
-			else if (op_type == TOKEN_DIV_ASSIGN) math_node->op = TOKEN_SLASH;
-			else if (op_type == TOKEN_MOD_ASSIGN) math_node->op = TOKEN_PERCENT;
-			else if (op_type == TOKEN_AND_ASSIGN) math_node->op = TOKEN_AMP;
-			else if (op_type == TOKEN_OR_ASSIGN) math_node->op = TOKEN_BITOR;
-			else if (op_type == TOKEN_XOR_ASSIGN) math_node->op = TOKEN_BITXOR;
-			else if (op_type == TOKEN_LSHIFT_ASSIGN) math_node->op = TOKEN_LSHIFT;
-			else if (op_type == TOKEN_RSHIFT_ASSIGN) math_node->op = TOKEN_RSHIFT;
-
-			math_node->left = clone_ast(n);
-			math_node->right = right_expr;
-
-			if (math_node->left->type.kind == TYPE_DOUBLE || math_node->right->type.kind == TYPE_DOUBLE ||
-				math_node->left->type.kind == TYPE_FLOAT || math_node->right->type.kind == TYPE_FLOAT) {
-				math_node->type = promote_binary_types(&math_node->left, &math_node->right);
-			}
-			else if (math_node->left->type.kind == TYPE_POINTER || math_node->left->type.base_type != NULL) {
-				math_node->type = math_node->left->type;
-			}
-			else if (math_node->right->type.kind == TYPE_POINTER || math_node->right->type.base_type != NULL) {
-				math_node->type = math_node->right->type;
-			}
-			else {
-				math_node->type.kind = TYPE_INT;
-				math_node->type.is_unsigned = (math_node->left->type.is_unsigned || math_node->right->type.is_unsigned);
-			}
-
-			assignment_node->right = math_node;
+			compound_node->left = n;
+			compound_node->right = right_expr;
+			compound_node->type = n->type;
+			n = compound_node;
 		}
-
-		assignment_node->type = n->type;
-		n = assignment_node;
 	}
 	return n;
 }
@@ -1821,6 +1874,9 @@ ASTNode* parse_program(void) {
 
 	int arg_off = 8; // Standard x86 32-bit EBP offset tracking for arguments (EBP+8, EBP+12...)
 	int is_var = 0;
+	DataType p_types[32];
+	int p_count = 0;
+	int has_proto = 0;
 
 	if ((decl_type.kind == TYPE_STRUCT || decl_type.kind == TYPE_UNION) &&
 		decl_type.base_type == NULL && !decl_type.is_array && get_type_size(decl_type) > 8) {
@@ -1829,9 +1885,11 @@ ASTNode* parse_program(void) {
 
 	while (cur_tok.type != TOKEN_RPAREN) {
 		if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN) {
+			has_proto = 1;
 			match(TOKEN_VOID);
 			break;
 		}
+		has_proto = 1;
 		if (cur_tok.type == TOKEN_ELLIPSIS) {
 			is_var = 1;
 			match(TOKEN_ELLIPSIS);
@@ -1855,7 +1913,8 @@ ASTNode* parse_program(void) {
 		DataType pt = parse_base_type();
 
 		char p_name[64];
-		pt = parse_declarator(pt, p_name, &is_func_stdcall);
+		int param_stdcall = 0;
+		pt = parse_declarator(pt, p_name, &param_stdcall);
 
 		while (cur_tok.type == TOKEN_LBRACKET) {
 			match(TOKEN_LBRACKET);
@@ -1882,6 +1941,10 @@ ASTNode* parse_program(void) {
 			pt = make_pointer_to(pt);
 		}
 
+		if (p_count < 32) {
+			p_types[p_count++] = pt;
+		}
+
 		Symbol* sym = (Symbol*)calloc(1, sizeof(Symbol));
 		if (!sym) { fprintf(stderr, "Out of memory.\n"); exit(1); }
 		strcpy(sym->name, p_name);
@@ -1901,10 +1964,17 @@ ASTNode* parse_program(void) {
 	}
 	match(TOKEN_RPAREN);
 
-	// Build function type wrapping its return type (decl_type)
+	// Build function type wrapping its return type (decl_type) and prototype parameter list
 	int param_bytes = arg_off - 8;
 	DataType func_type = make_func_returning(decl_type);
 	func_type.is_stdcall = is_func_stdcall;
+	func_type.has_prototype = has_proto;
+	func_type.param_count = p_count;
+	if (p_count > 0) {
+		func_type.param_types = (DataType*)calloc((size_t)p_count, sizeof(DataType));
+		if (!func_type.param_types) { fprintf(stderr, "Out of memory.\n"); exit(1); }
+		memcpy(func_type.param_types, p_types, sizeof(DataType) * (size_t)p_count);
+	}
 
 	// 9. CRITICAL HEADER PROTOTYPE LOOKAHEAD CHECK
 	if (cur_tok.type == TOKEN_SEMI) {
@@ -1955,6 +2025,7 @@ ASTNode* parse_program(void) {
 	}
 	ASTNode* n = create_node(AST_FUNC_DECL);
 	strcpy(n->name, name);
+	n->type = decl_type;
 	n->param_bytes = is_func_stdcall ? param_bytes : 0;
 	n->body = parse_stmt();
 	// Align local variable stack allocation to 16-byte boundary
@@ -2071,31 +2142,11 @@ ASTNode* parse_stmt(void) {
 
 		// Block-scope function prototype: e.g., extern int helper(int x); or void clear_local_symbols(void);
 		if (cur_tok.type == TOKEN_LPAREN) {
-			match(TOKEN_LPAREN);
+			DataType* blk_params = NULL;
+			int blk_param_cnt = 0;
+			int blk_has_proto = 0;
 			int is_var = 0;
-			while (cur_tok.type != TOKEN_RPAREN) {
-				if (cur_tok.type == TOKEN_VOID && peek_next_token().type == TOKEN_RPAREN)
-				{
-					match(TOKEN_VOID);
-					break;
-				}
-				if (cur_tok.type == TOKEN_ELLIPSIS) {
-					is_var = 1;
-					match(TOKEN_ELLIPSIS);
-					break;
-				}
-				if (cur_tok.type == TOKEN_REGISTER) match(TOKEN_REGISTER);
-				parse_base_type();
-				while (cur_tok.type == TOKEN_STAR) match(TOKEN_STAR);
-				if (cur_tok.type == TOKEN_IDENT) match(TOKEN_IDENT);
-				while (cur_tok.type == TOKEN_LBRACKET) {
-					match(TOKEN_LBRACKET);
-					if (cur_tok.type != TOKEN_RBRACKET) parse_array_bound();
-					match(TOKEN_RBRACKET);
-				}
-				if (cur_tok.type == TOKEN_COMMA) match(TOKEN_COMMA);
-			}
-			match(TOKEN_RPAREN);
+			parse_func_ptr_params(&blk_params, &blk_param_cnt, &blk_has_proto, &is_var);
 			if (cur_tok.type != TOKEN_SEMI) {
 				fprintf(stderr, "Syntax Error: Nested function definition '%s' is not allowed.\n", name);
 				exit(1);
@@ -2108,6 +2159,10 @@ ASTNode* parse_stmt(void) {
 				if (!func_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
 				strcpy(func_sym->name, name);
 				func_sym->type = make_func_returning(vt);
+				func_sym->type.is_stdcall = is_func_stdcall;
+				func_sym->type.param_types = blk_params;
+				func_sym->type.param_count = blk_param_cnt;
+				func_sym->type.has_prototype = blk_has_proto;
 				func_sym->is_local = 0;
 				func_sym->is_extern = 1;
 				func_sym->is_variadic = is_var;
@@ -2236,6 +2291,7 @@ ASTNode* parse_stmt(void) {
 
 					ASTNode* root_id = create_node(AST_IDENT);
 					strcpy(root_id->name, name);
+					root_id->sym = sym;
 					root_id->type = vt;
 
 					// Temporarily register symbol so nested AST nodes can resolve it
@@ -2303,6 +2359,7 @@ ASTNode* parse_stmt(void) {
 					if (dyn_init_expr != NULL) {
 						ASTNode* id_node = create_node(AST_IDENT);
 						strcpy(id_node->name, name);
+						id_node->sym = sym;
 						id_node->type = vt;
 
 						ASTNode* assign_node = create_node(AST_ASSIGN);

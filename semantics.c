@@ -10,7 +10,7 @@ int resolve_member_offset(ASTNode* node, int* total_offset, DataType* out_type) 
 
 	// Base Case: We hit the root identifier variable
 	if (node->kind == AST_IDENT) {
-		Symbol* sym = lookup_symbol(node->name);
+		Symbol* sym = node->sym ? node->sym : lookup_symbol(node->name);
 		if (!sym) {
 			fprintf(stderr, "Semantic Error: Variable '%s' is undefined.\n", node->name);
 			exit(1);

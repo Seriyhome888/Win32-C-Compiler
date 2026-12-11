@@ -9,7 +9,7 @@ static const char* gpr16[] = { "ax",  "cx",  "dx",  "bx",  "sp",  "bp",  "si",  
 static const char* gpr8[] = { "al",  "cl",  "dl",  "bl",  "ah",  "ch",  "dh",  "bh" };
 
 static const char* cc_suffix[] = {
-	"e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae"
+	"e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "p", "np"
 };
 
 // x86 condition code nibbles for 0x0F 0x80+cc (Jcc) and 0x0F 0x90+cc (SETcc)
@@ -23,7 +23,9 @@ static const unsigned char cc_opcode_nibble[] = {
 	0x2, // CC_B  (jb/setb)
 	0x6, // CC_BE (jbe/setbe)
 	0x7, // CC_A  (ja/seta)
-	0x3  // CC_AE (jae/setae)
+	0x3, // CC_AE (jae/setae)
+	0xA, // CC_P  (jp/setp)
+	0xB  // CC_NP (jnp/setnp)
 };
 
 MemAddr mem_ebp(int signed_offset) {
@@ -41,11 +43,39 @@ MemAddr mem_sym(const char* label, int disp) {
 	return m;
 }
 
+static int is_internal_asm_label(const char* name) {
+	if (!name) return 0;
+	return (strncmp(name, "str_lbl_", 8) == 0 ||
+		strncmp(name, "__init_str_", 11) == 0 ||
+		strncmp(name, "flt_lbl_", 8) == 0 ||
+		strncmp(name, "dbl_lbl_", 8) == 0 ||
+		strncmp(name, "inc_dbl_one_", 12) == 0 ||
+		strncmp(name, "inc_one_", 8) == 0 ||
+		strncmp(name, "u32_f64_", 8) == 0 ||
+		strncmp(name, "f64_u31_", 8) == 0 ||
+		strncmp(name, "dbl_neg_mask_", 13) == 0 ||
+		strncmp(name, "neg_mask_", 9) == 0);
+}
+
+static void format_asm_sym(const char* name, char* buf, size_t max_len) {
+	if (!name) {
+		snprintf(buf, max_len, "   ");
+	}
+	else if (is_internal_asm_label(name)) {
+		snprintf(buf, max_len, "%s", name);
+	}
+	else {
+		snprintf(buf, max_len, "_%s", name);
+	}
+}
+
 static void format_mem_asm(MemAddr m, char* buf, size_t max_len) {
 	if (m.is_symbol) {
-		if (m.disp == 0) snprintf(buf, max_len, "%s", m.sym_name);
-		else if (m.disp > 0) snprintf(buf, max_len, "%s + %d", m.sym_name, m.disp);
-		else snprintf(buf, max_len, "%s - %d", m.sym_name, -m.disp);
+		char sbuf[128];
+		format_asm_sym(m.sym_name, sbuf, sizeof(sbuf));
+		if (m.disp == 0) snprintf(buf, max_len, "%s", sbuf);
+		else if (m.disp > 0) snprintf(buf, max_len, "%s + %d", sbuf, m.disp);
+		else snprintf(buf, max_len, "%s - %d", sbuf, -m.disp);
 	}
 	else {
 		if (m.disp == 0) snprintf(buf, max_len, "%s", gpr32[m.base_reg]);
@@ -155,16 +185,6 @@ static void buf_push_bytes(ByteBuf* b, const void* src, int len) {
 	for (int i = 0; i < len; i++) buf_push_u8(b, p[i]);
 }
 
-static int is_internal_asm_label(const char* name) {
-	if (!name) return 0;
-	return (strncmp(name, "str_lbl_", 8) == 0 ||
-		strncmp(name, "__init_str_", 11) == 0 ||
-		strncmp(name, "flt_lbl_", 8) == 0 ||
-		strncmp(name, "dbl_lbl_", 8) == 0 ||
-		strncmp(name, "inc_", 4) == 0 ||
-		strncmp(name, "dbl_neg_mask_", 13) == 0 ||
-		strncmp(name, "neg_mask_", 9) == 0);
-}
 
 static int find_or_add_coff_sym(const char* name, int is_c_symbol) {
 	for (int i = 0; i < coff_sym_count; i++) {
@@ -470,7 +490,7 @@ void emit_init(EmitMode mode) {
 }
 void emit_begin_module(void) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf(".model flat, c\n");
+		printf(".model flat, syscall\n");
 		printf("option casemap:none\n");
 		printf(".code\n\n");
 	}
@@ -486,9 +506,9 @@ void emit_end_module(void) {
 void emit_begin_func(const char* name, int is_static, int total_frame, int probe_lbl, int done_lbl) {
 	if (current_mode == EMIT_MODE_ASM) {
 		if (!is_static) {
-			printf("PUBLIC %s\n", name);
+			printf("PUBLIC _%s\n", name);
 		}
-		printf("%s proc\n", name);
+		printf("_%s proc\n", name);
 		printf("    push ebp\n    mov ebp, esp\n");
 		if (total_frame >= 4096) {
 			printf("    mov eax, %d\n", total_frame);
@@ -538,9 +558,9 @@ void emit_begin_func(const char* name, int is_static, int total_frame, int probe
 void emit_end_func(const char* name, int callee_cleanup_bytes) {
 	if (current_mode == EMIT_MODE_ASM) {
 		if (callee_cleanup_bytes > 0)
-			printf("    mov esp, ebp\n    pop ebp\n    ret %d\n%s endp\n\n", callee_cleanup_bytes, name);
+			printf("    mov esp, ebp\n    pop ebp\n    ret %d\n_%s endp\n\n", callee_cleanup_bytes, name);
 		else
-			printf("    mov esp, ebp\n    pop ebp\n    ret\n%s endp\n\n", name);
+			printf("    mov esp, ebp\n    pop ebp\n    ret\n_%s endp\n\n", name);
 	}
 	else {
 		emit_func_epilogue_ret(callee_cleanup_bytes);
@@ -603,7 +623,7 @@ void emit_begin_externs(void) {
 }
 void emit_extern_proc(const char* name) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("extern %s:proc\n", name);
+		printf("extern _%s:proc\n", name);
 	}
 	else {
 		int idx = find_or_add_coff_sym(name, 1);
@@ -612,11 +632,13 @@ void emit_extern_proc(const char* name) {
 }
 void emit_extern_data(const char* label, int elem_size, int is_float, int is_double) {
 	if (current_mode == EMIT_MODE_ASM) {
-		if (is_double)      printf("extern %s:real8\n", label);
-		else if (is_float)  printf("extern %s:real4\n", label);
-		else if (elem_size == 1) printf("extern %s:byte\n", label);
-		else if (elem_size == 2) printf("extern %s:word\n", label);
-		else                printf("extern %s:dword\n", label);
+		char sbuf[128];
+		format_asm_sym(label, sbuf, sizeof(sbuf));
+		if (is_double)      printf("extern %s:real8\n", sbuf);
+		else if (is_float)  printf("extern %s:real4\n", sbuf);
+		else if (elem_size == 1) printf("extern %s:byte\n", sbuf);
+		else if (elem_size == 2) printf("extern %s:word\n", sbuf);
+		else                printf("extern %s:dword\n", sbuf);
 	}
 	else {
 		find_or_add_coff_sym(label, 1);
@@ -629,7 +651,9 @@ void emit_begin_data_segment(void) {
 }
 void emit_public_symbol(const char* label) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("PUBLIC %s\n", label);
+		char sbuf[128];
+		format_asm_sym(label, sbuf, sizeof(sbuf));
+		printf("PUBLIC %s\n", sbuf);
 	}
 	else {
 		int idx = find_or_add_coff_sym(label, 1);
@@ -638,7 +662,9 @@ void emit_public_symbol(const char* label) {
 }
 void emit_data_zeros(const char* label, int byte_count) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("%s DB %d DUP(0)\n", label ? label : "   ", byte_count);
+		char sbuf[128];
+		format_asm_sym(label, sbuf, sizeof(sbuf));
+		printf("%s DB %d DUP(0)\n", sbuf, byte_count);
 	}
 	else {
 		obj_define_data_label(label);
@@ -647,8 +673,10 @@ void emit_data_zeros(const char* label, int byte_count) {
 }
 void emit_data_bytes(const char* label, const unsigned char* data, int len) {
 	if (current_mode == EMIT_MODE_ASM) {
+		char sbuf[128];
+		format_asm_sym(label, sbuf, sizeof(sbuf));
 		for (int b = 0; b < len; b++) {
-			if (b == 0) printf("%s DB %u", label, (unsigned int)data[b]);
+			if (b == 0) printf("%s DB %u", sbuf, (unsigned int)data[b]);
 			else if ((b % 16) == 0) printf("\n    DB %u", (unsigned int)data[b]);
 			else printf(", %u", (unsigned int)data[b]);
 		}
@@ -699,7 +727,11 @@ else {
 }
 void emit_data_reloc(const char* label, const char* target_label) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("%s DD %s\n", label ? label : "   ", target_label);
+		char lbuf[128];
+		char tbuf[128];
+		format_asm_sym(label, lbuf, sizeof(lbuf));
+		format_asm_sym(target_label, tbuf, sizeof(tbuf));
+		printf("%s DD %s\n", lbuf, tbuf);
 	}
 	else {
 		obj_define_data_label(label);
@@ -711,7 +743,8 @@ void emit_data_reloc(const char* label, const char* target_label) {
 }
 void emit_data_scalar(const char* label, int size, int is_float, int int_val, double float_val) {
 	if (current_mode == EMIT_MODE_ASM) {
-		const char* prefix = label ? label : "   ";
+		char prefix[128];
+		format_asm_sym(label, prefix, sizeof(prefix));
 		if (size == 1)      printf("%s DB %d\n", prefix, int_val & 0xFF);
 		else if (size == 2) printf("%s DW %d\n", prefix, int_val & 0xFFFF);
 		else if (size == 8) {
@@ -864,7 +897,9 @@ void emit_lea_rm(HwReg dst, MemAddr addr) {
 }
 void emit_lea_sym_direct(HwReg dst, const char* sym_name) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("    lea %s, %s\n", gpr32[dst], sym_name);
+		char sbuf[128];
+		format_asm_sym(sym_name, sbuf, sizeof(sbuf));
+		printf("    lea %s, %s\n", gpr32[dst], sbuf);
 	}
 	else {
 		emit_mov_sym_addr(dst, sym_name);
@@ -872,7 +907,9 @@ void emit_lea_sym_direct(HwReg dst, const char* sym_name) {
 }
 void emit_mov_sym_addr(HwReg dst, const char* sym_name) {
 	if (current_mode == EMIT_MODE_ASM) {
-		printf("    mov %s, offset %s\n", gpr32[dst], sym_name);
+		char sbuf[128];
+		format_asm_sym(sym_name, sbuf, sizeof(sbuf));
+		printf("    mov %s, offset %s\n", gpr32[dst], sbuf);
 	}
 	else {
 		buf_push_u8(&text_buf, (unsigned char)(0xB8 + ((int)dst & 7)));
@@ -1082,7 +1119,7 @@ void emit_pop_r(HwReg reg) {
 	else buf_push_u8(&text_buf, (unsigned char)(0x58 + ((int)reg & 7)));
 }
 void emit_call_direct(const char* func_name) {
-	if (current_mode == EMIT_MODE_ASM) printf("    call %s\n", func_name);
+	if (current_mode == EMIT_MODE_ASM) printf("    call _%s\n", func_name);
 	else {
 		buf_push_u8(&text_buf, 0xE8);
 		int sym_idx = find_or_add_coff_sym(func_name, 1);
@@ -1253,6 +1290,10 @@ void emit_mulsd_xm(int dst_xmm, MemAddr addr) {
 	}
 	else { buf_push_u8(&text_buf, 0xF2); buf_push_u8(&text_buf, 0x0F); buf_push_u8(&text_buf, 0x59); obj_emit_modrm_mem(dst_xmm, addr); }
 }
+void emit_xorps_xx(int dst_xmm, int src_xmm) {
+	if (current_mode == EMIT_MODE_ASM) printf("    xorps xmm%d, xmm%d\n", dst_xmm, src_xmm);
+	else { buf_push_u8(&text_buf, 0x0F); buf_push_u8(&text_buf, 0x57); obj_emit_modrm_reg(dst_xmm, src_xmm); }
+}
 void emit_xorpd_xx(int dst_xmm, int src_xmm) {
 	if (current_mode == EMIT_MODE_ASM) printf("    xorpd xmm%d, xmm%d\n", dst_xmm, src_xmm);
 	else { buf_push_u8(&text_buf, 0x66); buf_push_u8(&text_buf, 0x0F); buf_push_u8(&text_buf, 0x57); obj_emit_modrm_reg(dst_xmm, src_xmm); }
@@ -1260,6 +1301,10 @@ void emit_xorpd_xx(int dst_xmm, int src_xmm) {
 void emit_comiss(int xmm1, int xmm2) {
 	if (current_mode == EMIT_MODE_ASM) printf("    comiss xmm%d, xmm%d\n", xmm1, xmm2);
 	else { buf_push_u8(&text_buf, 0x0F); buf_push_u8(&text_buf, 0x2F); obj_emit_modrm_reg(xmm1, xmm2); }
+}
+void emit_ucomiss(int xmm1, int xmm2) {
+	if (current_mode == EMIT_MODE_ASM) printf("    ucomiss xmm%d, xmm%d\n", xmm1, xmm2);
+	else { buf_push_u8(&text_buf, 0x0F); buf_push_u8(&text_buf, 0x2E); obj_emit_modrm_reg(xmm1, xmm2); }
 }
 void emit_comisd(int xmm1, int xmm2) {
 	if (current_mode == EMIT_MODE_ASM) printf("    comisd xmm%d, xmm%d\n", xmm1, xmm2);

@@ -35,7 +35,9 @@ typedef enum {
 	CC_B,   // <  unsigned / float (setb / jb)
 	CC_BE,  // <= unsigned / float (setbe / jbe)
 	CC_A,   // >  unsigned / float (seta / ja)
-	CC_AE   // >= unsigned / float (setae / jae)
+	CC_AE,  // >= unsigned / float (setae / jae)
+	CC_P,   // parity / unordered NaN (setp / jp)
+	CC_NP   // not parity / ordered (setnp / jnp)
 } CondCode;
 
 typedef struct {
@@ -147,8 +149,10 @@ void emit_divsd_xx(int dst_xmm, int src_xmm);
 void emit_addsd_xm(int dst_xmm, MemAddr addr);
 void emit_subsd_xm(int dst_xmm, MemAddr addr);
 void emit_mulsd_xm(int dst_xmm, MemAddr addr);
+void emit_xorps_xx(int dst_xmm, int src_xmm);
 void emit_xorpd_xx(int dst_xmm, int src_xmm);
 void emit_comiss(int xmm1, int xmm2);
+void emit_ucomiss(int xmm1, int xmm2);
 void emit_comisd(int xmm1, int xmm2);
 void emit_ucomisd(int xmm1, int xmm2);
 void emit_cvtsi2ss(int dst_xmm, HwReg src);
