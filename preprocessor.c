@@ -585,7 +585,25 @@ void expand_line(const char* input_line, char* output_line) {
 
 							int a_idx = 0;
 							int brace_depth = 0;
-							while (i < line_len && (input_line[i] != ',' || brace_depth > 0) && input_line[i] != ')') {
+							while (i < line_len && (brace_depth > 0 || (input_line[i] != ',' && input_line[i] != ')'))) {
+								if (input_line[i] == '"' || input_line[i] == '\'') {
+									char quote = input_line[i];
+									if (a_idx < MAX_LINE_LEN - 1) extracted_args[arg_cnt][a_idx++] = input_line[i];
+									i++;
+									while (i < line_len && input_line[i] != quote) {
+										if (input_line[i] == '\\' && i + 1 < line_len) {
+											if (a_idx < MAX_LINE_LEN - 1) extracted_args[arg_cnt][a_idx++] = input_line[i];
+											i++;
+										}
+										if (a_idx < MAX_LINE_LEN - 1) extracted_args[arg_cnt][a_idx++] = input_line[i];
+										i++;
+									}
+									if (i < line_len) {
+										if (a_idx < MAX_LINE_LEN - 1) extracted_args[arg_cnt][a_idx++] = input_line[i];
+										i++;
+									}
+									continue;
+								}
 								if (input_line[i] == '(') brace_depth++;
 								if (input_line[i] == ')') brace_depth--;
 
