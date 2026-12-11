@@ -15,69 +15,266 @@ int current_scope_level = 0;
 static int anon_tag_counter = 0;
 
 void match(TokenType type);
+ASTNode* parse_ternary(void);
+ASTNode* parse_assignment(void);
 ASTNode* parse_expr(void);
 static ASTNode* ensure_float_node(ASTNode* node);
 static ASTNode* ensure_double_node(ASTNode* node);
 static int parse_array_bound(void);
+static int parse_const_int_expr(const char* context);
+static void append_init_elem(InitElem** list, int* count, int* cap, InitElem elem);
 
 static int is_type_name(Token tok);
 static DataType parse_base_type(void);
 static DataType parse_abstract_declarator(DataType base_type);
 
-static int parse_const_scalar_init(int* out_int, double* out_float) {
-	if (cur_tok.type == TOKEN_LPAREN) {
-		match(TOKEN_LPAREN);
-		if (is_type_name(cur_tok) || cur_tok.type == TOKEN_VOID) {
-			DataType cast_t;
-			memset(&cast_t, 0, sizeof(cast_t));
-			if (cur_tok.type == TOKEN_VOID) {
-				cast_t.kind = TYPE_INT;
-				match(TOKEN_VOID);
-			}
-			else {
-				cast_t = parse_base_type();
-			}
-			cast_t = parse_abstract_declarator(cast_t);
-			match(TOKEN_RPAREN);
-			int ok = parse_const_scalar_init(out_int, out_float);
-			if (ok && cast_t.kind == TYPE_INT && cast_t.base_type == NULL) {
-				*out_float = (double)(*out_int);
-			}
-			return ok;
-		}
-		int ok = parse_const_scalar_init(out_int, out_float);
-		match(TOKEN_RPAREN);
-		return ok;
-	}
+static void free_ast(ASTNode* node) {
+	if (!node) return;
+	free_ast(node->left);
+	free_ast(node->right);
+	free_ast(node->cond);
+	free_ast(node->body);
+	free_ast(node->else_body);
+	free_ast(node->next);
+	free(node);
+}
 
-	int sign = 1;
-	if (cur_tok.type == TOKEN_MINUS) {
-		sign = -1;
-		match(TOKEN_MINUS);
-	}
-	if (cur_tok.type == TOKEN_INT_LIT) {
-		*out_int = sign * cur_tok.int_val;
-		*out_float = (double)(*out_int);
-		match(TOKEN_INT_LIT);
-		return 1;
-	}
-	if (cur_tok.type == TOKEN_FLOAT_LIT || cur_tok.type == TOKEN_DOUBLE_LIT) {
-		TokenType lit_tok = cur_tok.type;
-		*out_float = sign * cur_tok.float_val;
-		*out_int = (int)(*out_float);
-		match(lit_tok);
-		return 1;
-	}
-	if (cur_tok.type == TOKEN_IDENT) {
-		Symbol* sym = lookup_symbol(cur_tok.lexeme);
-		if (sym && sym->is_enum_const) {
-			*out_int = sign * sym->init_int;
-			*out_float = (double)(*out_int);
-			match(TOKEN_IDENT);
+static int eval_const_scalar_ast(ASTNode* node, int* out_int, double* out_float, int* out_is_float, int* out_is_unsigned) {
+	if (!node) return 0;
+	if (node->kind == AST_LITERAL) {
+		if (node->type.kind == TYPE_INT && node->type.base_type == NULL) {
+			*out_int = node->int_val;
+			*out_float = node->type.is_unsigned ? (double)(unsigned int)node->int_val : (double)node->int_val;
+			*out_is_float = 0;
+			*out_is_unsigned = node->type.is_unsigned ? 1 : 0;
 			return 1;
 		}
+		if ((node->type.kind == TYPE_FLOAT || node->type.kind == TYPE_DOUBLE) && node->type.base_type == NULL) {
+			*out_float = node->float_val;
+			*out_int = (int)node->float_val;
+			*out_is_float = 1;
+			*out_is_unsigned = 0;
+			return 1;
+		}
+		return 0;
+	}
+	if (node->kind == AST_UNOP) {
+		int li = 0, lf_flag = 0, lu = 0;
+		double lf = 0.0;
+		if (!eval_const_scalar_ast(node->left, &li, &lf, &lf_flag, &lu)) return 0;
+		if (node->op == TOKEN_MINUS) {
+			if (lf_flag) {
+				*out_float = -lf;
+				*out_int = (int)(*out_float);
+				*out_is_float = 1;
+				*out_is_unsigned = 0;
+			}
+			else {
+				unsigned int neg_u = 0u - (unsigned int)li;
+				*out_int = (int)neg_u;
+				*out_float = lu ? (double)neg_u : (double)(*out_int);
+				*out_is_float = 0;
+				*out_is_unsigned = lu;
+			}
+			return 1;
+		}
+		if (node->op == TOKEN_NOT) {
+			int truth = lf_flag ? (lf != 0.0) : (li != 0);
+			*out_int = truth ? 0 : 1;
+			*out_float = (double)(*out_int);
+			*out_is_float = 0;
+			*out_is_unsigned = 0;
+			return 1;
+		}
+		if (node->op == TOKEN_BITNOT) {
+			if (lf_flag) return 0;
+			*out_int = ~li;
+			*out_float = lu ? (double)(unsigned int)(*out_int) : (double)(*out_int);
+			*out_is_float = 0;
+			*out_is_unsigned = lu;
+			return 1;
+		}
+		if (node->op == TOKEN_FLOAT_LIT || node->op == TOKEN_DOUBLE) {
+			*out_float = lf_flag ? lf : (lu ? (double)(unsigned int)li : (double)li);
+			if (node->op == TOKEN_FLOAT_LIT) *out_float = (double)(float)(*out_float);
+			*out_int = (int)(*out_float);
+			*out_is_float = 1;
+			*out_is_unsigned = 0;
+			return 1;
+		}
+		if (node->op == TOKEN_TYPEDEF) {
+			int to_ptr = (node->type.base_type != NULL || node->type.kind == TYPE_POINTER || node->type.is_array);
+			if (!to_ptr && (node->type.kind == TYPE_DOUBLE || node->type.kind == TYPE_FLOAT)) {
+				double dv = lf_flag ? lf : (lu ? (double)(unsigned int)li : (double)li);
+				if (node->type.kind == TYPE_FLOAT) dv = (double)(float)dv;
+				*out_float = dv;
+				*out_int = (int)dv;
+				*out_is_float = 1;
+				*out_is_unsigned = 0;
+				return 1;
+			}
+			int to_u = (!to_ptr && node->type.is_unsigned) ? 1 : 0;
+			int iv = lf_flag ? (to_u ? (int)(unsigned int)lf : (int)lf) : li;
+			if (!to_ptr && node->type.kind == TYPE_CHAR) {
+				iv = to_u ? (int)(unsigned char)iv : (int)(signed char)iv;
+			}
+			else if (!to_ptr && node->type.kind == TYPE_SHORT) {
+				iv = to_u ? (int)(unsigned short)iv : (int)(short)iv;
+			}
+			*out_int = iv;
+			*out_float = to_u ? (double)(unsigned int)iv : (double)iv;
+			*out_is_float = 0;
+			*out_is_unsigned = to_u;
+			return 1;
+		}
+		return 0;
+	}
+	if (node->kind == AST_TERNARY) {
+		int ci = 0, cf_flag = 0, cu = 0;
+		double cf = 0.0;
+		if (!eval_const_scalar_ast(node->cond, &ci, &cf, &cf_flag, &cu)) return 0;
+		int cond_true = cf_flag ? (cf != 0.0) : (ci != 0);
+		return eval_const_scalar_ast(cond_true ? node->left : node->right, out_int, out_float, out_is_float, out_is_unsigned);
+	}
+	if (node->kind == AST_BINOP) {
+		int li = 0, lf_flag = 0, lu = 0;
+		double lf = 0.0;
+		if (!eval_const_scalar_ast(node->left, &li, &lf, &lf_flag, &lu)) return 0;
+		if (node->op == TOKEN_LOGAND) {
+			int ltruth = lf_flag ? (lf != 0.0) : (li != 0);
+			if (!ltruth) {
+				*out_int = 0; *out_float = 0.0; *out_is_float = 0; *out_is_unsigned = 0;
+				return 1;
+			}
+			int ri = 0, rf_flag = 0, ru = 0;
+			double rf = 0.0;
+			if (!eval_const_scalar_ast(node->right, &ri, &rf, &rf_flag, &ru)) return 0;
+			*out_int = (rf_flag ? (rf != 0.0) : (ri != 0)) ? 1 : 0;
+			*out_float = (double)(*out_int); *out_is_float = 0; *out_is_unsigned = 0;
+			return 1;
+		}
+		if (node->op == TOKEN_LOGOR) {
+			int ltruth = lf_flag ? (lf != 0.0) : (li != 0);
+			if (ltruth) {
+				*out_int = 1; *out_float = 1.0; *out_is_float = 0; *out_is_unsigned = 0;
+				return 1;
+			}
+			int ri = 0, rf_flag = 0, ru = 0;
+			double rf = 0.0;
+			if (!eval_const_scalar_ast(node->right, &ri, &rf, &rf_flag, &ru)) return 0;
+			*out_int = (rf_flag ? (rf != 0.0) : (ri != 0)) ? 1 : 0;
+			*out_float = (double)(*out_int); *out_is_float = 0; *out_is_unsigned = 0;
+			return 1;
+		}
+		int ri = 0, rf_flag = 0, ru = 0;
+		double rf = 0.0;
+		if (!eval_const_scalar_ast(node->right, &ri, &rf, &rf_flag, &ru)) return 0;
+		if (lf_flag || rf_flag) {
+			double a = lf_flag ? lf : (lu ? (double)(unsigned int)li : (double)li);
+			double b = rf_flag ? rf : (ru ? (double)(unsigned int)ri : (double)ri);
+			int is_cmp = 0;
+			int cmp_res = 0;
+			double fres = 0.0;
+			if (node->op == TOKEN_PLUS) fres = a + b;
+			else if (node->op == TOKEN_MINUS) fres = a - b;
+			else if (node->op == TOKEN_STAR) fres = a * b;
+			else if (node->op == TOKEN_SLASH) { if (b == 0.0) return 0; fres = a / b; }
+			else if (node->op == TOKEN_EQUAL) { is_cmp = 1; cmp_res = (a == b); }
+			else if (node->op == TOKEN_NOT_EQUAL) { is_cmp = 1; cmp_res = (a != b); }
+			else if (node->op == TOKEN_LESS) { is_cmp = 1; cmp_res = (a < b); }
+			else if (node->op == TOKEN_LESS_EQUAL) { is_cmp = 1; cmp_res = (a <= b); }
+			else if (node->op == TOKEN_GREATER) { is_cmp = 1; cmp_res = (a > b); }
+			else if (node->op == TOKEN_GREATER_EQUAL) { is_cmp = 1; cmp_res = (a >= b); }
+			else return 0;
+			if (is_cmp) {
+				*out_int = cmp_res; *out_float = (double)cmp_res; *out_is_float = 0; *out_is_unsigned = 0;
+			}
+			else {
+				*out_float = fres; *out_int = (int)fres; *out_is_float = 1; *out_is_unsigned = 0;
+			}
+			return 1;
+		}
+		int is_u = (lu || ru || node->type.is_unsigned) ? 1 : 0;
+		unsigned int ua = (unsigned int)li;
+		unsigned int ub = (unsigned int)ri;
+		int res = 0;
+		int res_u = is_u;
+		if (node->op == TOKEN_PLUS) res = (int)(ua + ub);
+		else if (node->op == TOKEN_MINUS) res = (int)(ua - ub);
+		else if (node->op == TOKEN_STAR) res = (int)(ua * ub);
+		else if (node->op == TOKEN_SLASH) {
+			if (ri == 0) return 0;
+			res = is_u ? (int)(ua / ub) : (li / ri);
+		}
+		else if (node->op == TOKEN_PERCENT) {
+			if (ri == 0) return 0;
+			res = is_u ? (int)(ua % ub) : (li % ri);
+		}
+		else if (node->op == TOKEN_AMP) res = (int)(ua & ub);
+		else if (node->op == TOKEN_BITOR) res = (int)(ua | ub);
+		else if (node->op == TOKEN_BITXOR) res = (int)(ua ^ ub);
+		else if (node->op == TOKEN_LSHIFT) { res = (int)(ua << (ub & 31u)); res_u = lu; }
+		else if (node->op == TOKEN_RSHIFT) { res = lu ? (int)(ua >> (ub & 31u)) : (li >> (int)(ub & 31u)); res_u = lu; }
+		else if (node->op == TOKEN_EQUAL) { res = (ua == ub) ? 1 : 0; res_u = 0; }
+		else if (node->op == TOKEN_NOT_EQUAL) { res = (ua != ub) ? 1 : 0; res_u = 0; }
+		else if (node->op == TOKEN_LESS) { res = is_u ? (ua < ub) : (li < ri); res_u = 0; }
+		else if (node->op == TOKEN_LESS_EQUAL) { res = is_u ? (ua <= ub) : (li <= ri); res_u = 0; }
+		else if (node->op == TOKEN_GREATER) { res = is_u ? (ua > ub) : (li > ri); res_u = 0; }
+		else if (node->op == TOKEN_GREATER_EQUAL) { res = is_u ? (ua >= ub) : (li >= ri); res_u = 0; }
+		else return 0;
+		*out_int = res;
+		*out_float = res_u ? (double)(unsigned int)res : (double)res;
+		*out_is_float = 0;
+		*out_is_unsigned = res_u;
+		return 1;
 	}
 	return 0;
+}
+
+static int parse_const_int_expr(const char* context) {
+	ASTNode* expr = parse_ternary();
+	int val = 0, is_float = 0, is_u = 0;
+	double fval = 0.0;
+	int ok = eval_const_scalar_ast(expr, &val, &fval, &is_float, &is_u);
+	free_ast(expr);
+	if (!ok || is_float) {
+		fprintf(stderr, "Semantic Error: C89 requires a constant integer expression for %s.\n", context);
+		exit(1);
+	}
+	return val;
+}
+
+static int parse_const_scalar_init(int* out_int, double* out_float) {
+	ASTNode* expr = parse_ternary();
+	int val = 0, is_float = 0, is_u = 0;
+	double fval = 0.0;
+	int ok = eval_const_scalar_ast(expr, &val, &fval, &is_float, &is_u);
+	free_ast(expr);
+	if (!ok) return 0;
+	*out_int = val;
+	*out_float = fval;
+	return 1;
+}
+
+static void intern_init_string(const char* data, int len, char* out_label) {
+	Symbol* str_sym = (Symbol*)calloc(1, sizeof(Symbol));
+	if (!str_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
+	sprintf(str_sym->name, "__init_str_%d", static_var_counter);
+	sprintf(str_sym->asm_label, "__init_str_%d", static_var_counter++);
+	str_sym->type.kind = TYPE_CHAR;
+	str_sym->type.is_array = 1;
+	str_sym->type.dim_count = 1;
+	str_sym->type.dimensions[0] = len + 1;
+	str_sym->is_static = 1;
+	str_sym->is_global_var = 1;
+	str_sym->has_init = 1;
+	for (int si = 0; si <= len; si++) {
+		InitElem ce = { si, 1, 0, (si < len) ? (unsigned char)data[si] : 0, 0.0, "" };
+		append_init_elem(&str_sym->init_elems, &str_sym->init_elem_count, &str_sym->init_int, ce);
+	}
+	str_sym->next = sym_table;
+	sym_table = str_sym;
+	strcpy(out_label, str_sym->asm_label);
 }
 
 static void append_init_elem(InitElem** list, int* count, int* cap, InitElem elem) {
@@ -197,11 +394,13 @@ static void parse_init_recursive(
 
 		Member* m = env->members;
 		while (m) {
+			if (m->name[0] == '\0') { m = m->next; continue; } // Skip unnamed bit-field padding
 			if (has_braces && cur_tok.type == TOKEN_RBRACE) break;
 			parse_init_recursive(m->type, byte_offset + m->offset, is_static_storage,
 				elems, elem_cnt, elem_cap, root_ident, stmt_tail, max_end_offset);
 			if (type.kind == TYPE_UNION) break; // C89 initializes first union member only
 			m = m->next;
+			while (m && m->name[0] == '\0') m = m->next;
 			if (m && cur_tok.type == TOKEN_COMMA) {
 				match(TOKEN_COMMA);
 				if (has_braces && cur_tok.type == TOKEN_RBRACE) break;
@@ -234,37 +433,38 @@ static void parse_init_recursive(
 		e.is_float = ((type.kind == TYPE_FLOAT || type.kind == TYPE_DOUBLE) && type.base_type == NULL);
 
 		if (type.kind == TYPE_POINTER && cur_tok.type == TOKEN_STRING) {
-			// Store string literal in a hidden static char[] symbol so .data can emit `dd <label>`
-			Symbol* str_sym = (Symbol*)calloc(1, sizeof(Symbol));
-			if (!str_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
-			sprintf(str_sym->name, "__init_str_%d", static_var_counter);
-			sprintf(str_sym->asm_label, "__init_str_%d", static_var_counter++);
-			str_sym->type.kind = TYPE_CHAR;
-			str_sym->type.is_array = 1;
-			str_sym->type.dim_count = 1;
-			str_sym->type.dimensions[0] = cur_tok.int_val + 1;
-			str_sym->is_static = 1;
-			str_sym->is_global_var = 1;
-			str_sym->has_init = 1;
-			for (int si = 0; si <= cur_tok.int_val; si++) {
-				InitElem ce = { si, 1, 0, (si < cur_tok.int_val) ? (unsigned char)cur_tok.lexeme[si] : 0, 0.0, "" };
-				append_init_elem(&str_sym->init_elems, &str_sym->init_elem_count, &str_sym->init_int, ce);
-			}
-			str_sym->next = sym_table;
-			sym_table = str_sym;
-
-			strcpy(e.str_label, str_sym->asm_label);
+			intern_init_string(cur_tok.lexeme, cur_tok.int_val, e.str_label);
 			match(TOKEN_STRING);
 		}
 		else if (!parse_const_scalar_init(&e.int_val, &e.float_val)) {
 			fprintf(stderr, "Semantic Error: Constant scalar initializer expected.\n");
 			exit(1);
 		}
-		append_init_elem(elems, elem_cnt, elem_cap, e);
+		if (type.bit_width > 0) {
+			unsigned int mask = (type.bit_width >= 32) ? 0xFFFFFFFFu : ((1u << type.bit_width) - 1u);
+			unsigned int bits = ((unsigned int)e.int_val & mask) << type.bit_offset;
+			int merged = 0;
+			for (int bi = 0; bi < *elem_cnt; bi++) {
+				if ((*elems)[bi].offset == byte_offset && (*elems)[bi].str_label[0] == '\0') {
+					unsigned int cur = (unsigned int)(*elems)[bi].int_val;
+					cur = (cur & ~(mask << type.bit_offset)) | bits;
+					(*elems)[bi].int_val = (int)cur;
+					merged = 1;
+					break;
+				}
+			}
+			if (!merged) {
+				e.int_val = (int)bits;
+				append_init_elem(elems, elem_cnt, elem_cap, e);
+			}
+		}
+		else {
+			append_init_elem(elems, elem_cnt, elem_cap, e);
+		}
 	}
 	else {
 		// Local stack variable: assign *(type*)((char*)&root_ident + byte_offset) = expr
-		ASTNode* rhs = parse_expr();
+		ASTNode* rhs = parse_assignment();
 		if (type.kind == TYPE_DOUBLE && type.base_type == NULL) rhs = ensure_double_node(rhs);
 		else if (type.kind == TYPE_FLOAT && type.base_type == NULL) rhs = ensure_float_node(rhs);
 
@@ -406,31 +606,7 @@ static DataType parse_enum_specifier(void) {
 
 			if (cur_tok.type == TOKEN_ASSIGN) {
 				match(TOKEN_ASSIGN);
-				int sign = 1;
-				if (cur_tok.type == TOKEN_MINUS) {
-					sign = -1;
-					match(TOKEN_MINUS);
-				}
-				if (cur_tok.type == TOKEN_INT_LIT) {
-					next_val = sign * cur_tok.int_val;
-					match(TOKEN_INT_LIT);
-				}
-				else if (cur_tok.type == TOKEN_IDENT) {
-					// Allow referencing an earlier enum constant: e.g. B = A + 1
-					Symbol* ref = lookup_symbol(cur_tok.lexeme);
-					if (ref && ref->is_enum_const) {
-						next_val = sign * ref->init_int;
-						match(TOKEN_IDENT);
-					}
-					else {
-						fprintf(stderr, "Semantic Error: Enum initializer '%s' is not a constant.\n", cur_tok.lexeme);
-						exit(1);
-					}
-				}
-				else {
-					fprintf(stderr, "Syntax Error: Expected integer constant in enum '%s'.\n", const_name);
-					exit(1);
-				}
+				next_val = parse_const_int_expr("enum constant");
 			}
 
 			register_enum_constant(const_name, next_val);
@@ -665,66 +841,13 @@ static void parse_func_ptr_params(DataType** out_params, int* out_count, int* ou
 	}
 }
 
-static int parse_const_array_expr(void);
-
-static int parse_const_array_primary(void) {
-	if (cur_tok.type == TOKEN_LPAREN) {
-		match(TOKEN_LPAREN);
-		int v = parse_const_array_expr();
-		match(TOKEN_RPAREN);
-		return v;
-	}
-	if (cur_tok.type == TOKEN_MINUS) {
-		match(TOKEN_MINUS);
-		return -parse_const_array_primary();
-	}
-	if (cur_tok.type == TOKEN_INT_LIT) {
-		int val = cur_tok.int_val;
-		match(TOKEN_INT_LIT);
-		return val;
-	}
-	if (cur_tok.type == TOKEN_IDENT) {
-		Symbol* sym = lookup_symbol(cur_tok.lexeme);
-		if (sym && sym->is_enum_const) {
-			int val = sym->init_int;
-			match(TOKEN_IDENT);
-			return val;
-		}
-	}
-	fprintf(stderr, "Syntax Error: Expected constant integer array dimension, got '%s'.\n", cur_tok.lexeme);
-	exit(1);
-}
-
-static int parse_const_array_mul(void) {
-	int left = parse_const_array_primary();
-	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_SLASH) {
-		TokenType op = cur_tok.type;
-		match(op);
-		int right = parse_const_array_primary();
-		if (op == TOKEN_STAR) left *= right;
-		else left /= right;
-	}
-	return left;
-}
-
-static int parse_const_array_expr(void) {
-	int left = parse_const_array_mul();
-	while (cur_tok.type == TOKEN_PLUS || cur_tok.type == TOKEN_MINUS) {
-		TokenType op = cur_tok.type;
-		match(op);
-		int right = parse_const_array_mul();
-		if (op == TOKEN_PLUS) left += right;
-		else left -= right;
-	}
-	return left;
-}
-
 static int parse_array_bound(void) {
-	return parse_const_array_expr();
+	return parse_const_int_expr("array dimension");
 }
 
 // Parses standard declarators AND function pointer declarators: e.g. (*fp)(int, int) or (*ops[4])(int)
-static DataType parse_declarator(DataType base_type, char* out_name, int* out_is_stdcall) {
+// When allow_abstract != 0, the identifier may be omitted (used for C89 function prototype parameters).
+static DataType parse_declarator_opt(DataType base_type, char* out_name, int* out_is_stdcall, int allow_abstract) {
 	if (out_is_stdcall) *out_is_stdcall = 0;
 
 	while (cur_tok.type == TOKEN_STAR || cur_tok.type == TOKEN_CONST ||
@@ -760,8 +883,13 @@ static DataType parse_declarator(DataType base_type, char* out_name, int* out_is
 			fp_stdcall = 1;
 			match(TOKEN_STDCALL);
 		}
-		strcpy(out_name, cur_tok.lexeme);
-		match(TOKEN_IDENT);
+		if (allow_abstract && cur_tok.type != TOKEN_IDENT) {
+			out_name[0] = '\0';
+		}
+		else {
+			strcpy(out_name, cur_tok.lexeme);
+			match(TOKEN_IDENT);
+		}
 
 		int arr_dims[8] = { 0 };
 		int arr_count = 0;
@@ -787,9 +915,17 @@ static DataType parse_declarator(DataType base_type, char* out_name, int* out_is
 		return full_type;
 	}
 
+	if (allow_abstract && cur_tok.type != TOKEN_IDENT) {
+		out_name[0] = '\0';
+		return base_type;
+	}
 	strcpy(out_name, cur_tok.lexeme);
 	match(TOKEN_IDENT);
 	return base_type;
+}
+
+static DataType parse_declarator(DataType base_type, char* out_name, int* out_is_stdcall) {
+	return parse_declarator_opt(base_type, out_name, out_is_stdcall, 0);
 }
 
 // Parses abstract pointer and function-pointer suffixes (no identifier name):
@@ -1050,7 +1186,7 @@ ASTNode* parse_postfix(void) {
 
 			ASTNode** arg_tail = &(call->left);
 			while (cur_tok.type != TOKEN_RPAREN && cur_tok.type != TOKEN_EOF) {
-				*arg_tail = parse_expr();
+				*arg_tail = parse_assignment();
 				(*arg_tail)->next = NULL;
 				arg_tail = &((*arg_tail)->next);
 				if (cur_tok.type == TOKEN_COMMA) match(TOKEN_COMMA);
@@ -1143,10 +1279,11 @@ ASTNode* parse_unary(void) {
 		match(TOKEN_SIZEOF);
 
 		int size_result = 0;
-		match(TOKEN_LPAREN);
+		Token after_lp = (cur_tok.type == TOKEN_LPAREN) ? peek_next_token() : cur_tok;
 
-		// Case A: A primitive keyword or type alias name is passed (e.g., sizeof(int) or sizeof(PointType))
-		if (is_type_name(cur_tok) || cur_tok.type == TOKEN_VOID) {
+		// Case A: sizeof(type-name)
+		if (cur_tok.type == TOKEN_LPAREN && (is_type_name(after_lp) || after_lp.type == TOKEN_VOID)) {
+			match(TOKEN_LPAREN);
 			DataType vt;
 			memset(&vt, 0, sizeof(vt));
 			if (cur_tok.type == TOKEN_VOID) {
@@ -1157,28 +1294,31 @@ ASTNode* parse_unary(void) {
 				vt = parse_base_type();
 			}
 			vt = parse_abstract_declarator(vt);
+			while (cur_tok.type == TOKEN_LBRACKET) {
+				match(TOKEN_LBRACKET);
+				vt.is_array = 1;
+				vt.dimensions[vt.dim_count++] = parse_array_bound();
+				match(TOKEN_RBRACKET);
+			}
 			size_result = get_type_size(vt);
+			match(TOKEN_RPAREN);
 		}
-
-		// Case B: An active expression or variable identifier is passed (e.g., sizeof(bob.age))
+		// Case B: sizeof unary-expression (handles both `sizeof x`, `sizeof *p`, and `sizeof(x)`)
 		else {
-			ASTNode* expr_node = parse_expr();
+			ASTNode* expr_node = parse_unary();
 
-			// String literals have array type char[len + 1] in C89 (includes '\0')
 			if (expr_node->kind == AST_LITERAL && expr_node->type.kind == TYPE_POINTER) {
 				size_result = expr_node->int_val + 1;
 			}
-			// If it's a plain variable identifier, pull details from the symbol table
 			else if (expr_node->kind == AST_IDENT) {
 				Symbol* sym = expr_node->sym ? expr_node->sym : lookup_symbol(expr_node->name);
 				if (sym) {
 					size_result = get_type_size(sym->type);
 				}
 				else {
-					size_result = 4; // Fallback default
+					size_result = 4;
 				}
 			}
-			// Handle struct member configurations (e.g., sizeof(bob.salary))
 			else if (expr_node->kind == AST_MEMBER_ACCESS) {
 				DataType out_type;
 				int total_offset = 0;
@@ -1186,18 +1326,16 @@ ASTNode* parse_unary(void) {
 				size_result = get_type_size(out_type);
 			}
 			else {
-				// Fall back to evaluating the explicit evaluation node type context
 				size_result = get_type_size(expr_node->type);
 			}
 
-			free(expr_node);
+			free_ast(expr_node);
 		}
 
-		match(TOKEN_RPAREN);
-
-		// LOWER TO AN AST_LITERAL: Convert the evaluated sizeof into a constant literal node!
+		// LOWER TO AN AST_LITERAL (C89 size_t is unsigned int on 32-bit x86)
 		ASTNode* literal_node = create_node(AST_LITERAL);
 		literal_node->type.kind = TYPE_INT;
+		literal_node->type.is_unsigned = 1;
 		literal_node->int_val = size_result;
 
 		return literal_node;
@@ -1458,7 +1596,7 @@ static ASTNode* clone_ast(ASTNode* src) {
 	return dst;
 }
 
-ASTNode* parse_expr(void) {
+ASTNode* parse_assignment(void) {
 	ASTNode* n = parse_ternary();
 
 	if (cur_tok.type == TOKEN_ASSIGN || cur_tok.type == TOKEN_ADD_ASSIGN ||
@@ -1471,7 +1609,7 @@ ASTNode* parse_expr(void) {
 		TokenType op_type = cur_tok.type;
 		match(op_type);
 
-		ASTNode* right_expr = parse_expr();
+		ASTNode* right_expr = parse_assignment();
 
 		if (op_type == TOKEN_ASSIGN) {
 			ASTNode* assignment_node = create_node(AST_ASSIGN);
@@ -1502,6 +1640,20 @@ ASTNode* parse_expr(void) {
 	return n;
 }
 
+ASTNode* parse_expr(void) {
+	ASTNode* n = parse_assignment();
+	while (cur_tok.type == TOKEN_COMMA) {
+		match(TOKEN_COMMA);
+		ASTNode* rhs = parse_assignment();
+		ASTNode* comma = create_node(AST_COMMA);
+		comma->left = n;
+		comma->right = rhs;
+		comma->type = rhs->type;
+		n = comma;
+	}
+	return n;
+}
+
 static int get_type_alignment(DataType type) {
 	if (type.kind == TYPE_POINTER || type.base_type != NULL) return 4;
 	if (type.kind == TYPE_CHAR) return 1;
@@ -1528,53 +1680,125 @@ ASTNode* parse_struct_or_union_with_tag(int is_union, const char* name) {
 	int total_size = 0;
 	int current_offset = 0;
 	int max_align = 1;
+	int bf_unit_offset = 0;
+	int bf_unit_size = 0;
+	int bf_bit_pos = 0;
 
 	while (cur_tok.type != TOKEN_RBRACE && cur_tok.type != TOKEN_EOF) {
 		// 1. Parse the shared base type once per declaration line (int, float, char, struct/union, typedef)
 		DataType base_m_type = parse_base_type();
 
-		// 2. Loop across comma-separated member declarators: e.g., int x, *y, z;
+		// 2. Loop across comma-separated member declarators: e.g., int x, *y, z; or unsigned a : 3, : 1, b : 4;
 		while (1) {
 			char m_name[64];
-			DataType m_type = parse_declarator(base_m_type, m_name, NULL);
+			DataType m_type;
+			if (cur_tok.type == TOKEN_COLON) {
+				m_name[0] = '\0';
+				m_type = base_m_type;
+			}
+			else {
+				m_type = parse_declarator(base_m_type, m_name, NULL);
+			}
 
-			// 3. Support fixed-size array members inside structs/unions
-			while (cur_tok.type == TOKEN_LBRACKET) {
-				match(TOKEN_LBRACKET);
-				m_type.is_array = 1;
-				m_type.dimensions[m_type.dim_count++] = parse_array_bound();
-				match(TOKEN_RBRACKET);
+			int is_bitfield = 0;
+			int bf_width = 0;
+			if (cur_tok.type == TOKEN_COLON) {
+				match(TOKEN_COLON);
+				is_bitfield = 1;
+				bf_width = parse_const_int_expr("bit-field width");
+			}
+			else {
+				// 3. Support fixed-size array members inside structs/unions
+				while (cur_tok.type == TOKEN_LBRACKET) {
+					match(TOKEN_LBRACKET);
+					m_type.is_array = 1;
+					m_type.dimensions[m_type.dim_count++] = parse_array_bound();
+					match(TOKEN_RBRACKET);
+				}
 			}
 
 			int member_size = get_type_size(m_type);
 			int member_align = get_type_alignment(m_type);
-			if (member_align > max_align) {
-				max_align = member_align;
-			}
 
-			Member* m = (Member*)calloc(1, sizeof(Member));
-			if (!m) {
-				fprintf(stderr, "Fatal Error: Out of memory during member allocation.\n");
-				exit(1);
-			}
-			strcpy(m->name, m_name);
-			m->type = m_type;
-
-			if (is_union) {
-				m->offset = 0;
-				if (member_size > total_size) {
-					total_size = member_size;
+			if (is_bitfield) {
+				if (bf_width < 0 || bf_width > member_size * 8) {
+					fprintf(stderr, "Semantic Error: Invalid bit-field width %d for '%s'.\n", bf_width, m_name);
+					exit(1);
 				}
+				if (bf_width == 0) {
+					if (!is_union && bf_unit_size > 0) {
+						bf_unit_size = 0;
+						bf_bit_pos = 0;
+					}
+					if (cur_tok.type == TOKEN_COMMA) {
+						match(TOKEN_COMMA);
+						continue;
+					}
+					break;
+				}
+				if (member_align > max_align) max_align = member_align;
+				m_type.bit_width = bf_width;
+				Member* m = (Member*)calloc(1, sizeof(Member));
+				if (!m) {
+					fprintf(stderr, "Fatal Error: Out of memory during member allocation.\n");
+					exit(1);
+				}
+				strcpy(m->name, m_name);
+				if (is_union) {
+					m_type.bit_offset = 0;
+					m->offset = 0;
+					if (member_size > total_size) total_size = member_size;
+				}
+				else if (bf_unit_size == member_size && bf_bit_pos + bf_width <= member_size * 8) {
+					m_type.bit_offset = bf_bit_pos;
+					m->offset = bf_unit_offset;
+					bf_bit_pos += bf_width;
+				}
+				else {
+					current_offset = (current_offset + member_align - 1) & ~(member_align - 1);
+					bf_unit_offset = current_offset;
+					bf_unit_size = member_size;
+					bf_bit_pos = bf_width;
+					m_type.bit_offset = 0;
+					m->offset = current_offset;
+					current_offset += member_size;
+					total_size = current_offset;
+				}
+				m->type = m_type;
+				*mem_tail = m;
+				mem_tail = &(m->next);
 			}
 			else {
-				current_offset = (current_offset + member_align - 1) & ~(member_align - 1);
-				m->offset = current_offset;
-				current_offset += member_size;
-				total_size = current_offset;
-			}
+				bf_unit_size = 0;
+				bf_bit_pos = 0;
+				if (member_align > max_align) {
+					max_align = member_align;
+				}
 
-			*mem_tail = m;
-			mem_tail = &(m->next);
+				Member* m = (Member*)calloc(1, sizeof(Member));
+				if (!m) {
+					fprintf(stderr, "Fatal Error: Out of memory during member allocation.\n");
+					exit(1);
+				}
+				strcpy(m->name, m_name);
+				m->type = m_type;
+
+				if (is_union) {
+					m->offset = 0;
+					if (member_size > total_size) {
+						total_size = member_size;
+					}
+				}
+				else {
+					current_offset = (current_offset + member_align - 1) & ~(member_align - 1);
+					m->offset = current_offset;
+					current_offset += member_size;
+					total_size = current_offset;
+				}
+
+				*mem_tail = m;
+				mem_tail = &(m->next);
+			}
 
 			if (cur_tok.type == TOKEN_COMMA) {
 				match(TOKEN_COMMA);
@@ -1709,18 +1933,33 @@ ASTNode* parse_program(void) {
 			match(cur_tok.type); // Consume 'struct' or 'union'
 
 			char tag_name[64];
-			strcpy(tag_name, cur_tok.lexeme);
-			match(TOKEN_IDENT); // Consume tag name (e.g. 'Packet')
+			if (cur_tok.type == TOKEN_IDENT) {
+				strcpy(tag_name, cur_tok.lexeme);
+				match(TOKEN_IDENT);
+			}
+			else {
+				snprintf(tag_name, sizeof(tag_name), "__anon_tag_%d", anon_tag_counter++);
+			}
 
 			if (cur_tok.type == TOKEN_LBRACE) {
-				// It is a struct/union definition: struct Packet { ... };
 				parse_struct_or_union_with_tag(is_u, tag_name);
 				if (cur_tok.type == TOKEN_SEMI) {
 					match(TOKEN_SEMI);
 				}
+				else {
+					decl_type.kind = is_u ? TYPE_UNION : TYPE_STRUCT;
+					strcpy(decl_type.struct_name, tag_name);
+					ret_kind = decl_type.kind;
+					has_parsed_struct_decl_type = 1;
+					break;
+				}
+			}
+			else if (cur_tok.type == TOKEN_SEMI) {
+				// Forward struct/union tag declaration: struct Node;
+				match(TOKEN_SEMI);
 			}
 			else {
-				// It is a global/extern/static variable or function using a struct/union tag
+				// Global/extern/static variable or function using a struct/union tag
 				decl_type.kind = is_u ? TYPE_UNION : TYPE_STRUCT;
 				strcpy(decl_type.struct_name, tag_name);
 				ret_kind = decl_type.kind;
@@ -1770,6 +2009,8 @@ ASTNode* parse_program(void) {
 			int has_init = 0;
 			int init_int = 0;
 			double init_float = 0.0;
+			char init_str_label[64];
+			init_str_label[0] = '\0';
 			InitElem* init_elems = NULL;
 			int init_elem_cnt = 0;
 			int init_elem_cap = 0;
@@ -1784,6 +2025,7 @@ ASTNode* parse_program(void) {
 
 				int is_agg = (decl_type.is_array ||
 					((decl_type.kind == TYPE_STRUCT || decl_type.kind == TYPE_UNION) && decl_type.base_type == NULL));
+				int is_ptr = (decl_type.kind == TYPE_POINTER || decl_type.base_type != NULL);
 
 				if (is_agg || cur_tok.type == TOKEN_LBRACE) {
 					ASTNode** dummy_tail = NULL;
@@ -1809,31 +2051,67 @@ ASTNode* parse_program(void) {
 						decl_type.dimensions[0] = (max_end + sub_sz - 1) / sub_sz;
 					}
 				}
+				else if (is_ptr && cur_tok.type == TOKEN_STRING) {
+					intern_init_string(cur_tok.lexeme, cur_tok.int_val, init_str_label);
+					match(TOKEN_STRING);
+				}
+				else if (is_ptr && cur_tok.type == TOKEN_AMP && peek_next_token().type == TOKEN_IDENT) {
+					match(TOKEN_AMP);
+					Symbol* target = lookup_symbol(cur_tok.lexeme);
+					if (!target || (!target->is_global_var && target->type.kind != TYPE_FUNC)) {
+						fprintf(stderr, "Semantic Error: Address of '%s' is not a compile-time constant.\n", cur_tok.lexeme);
+						exit(1);
+					}
+					strcpy(init_str_label, target->is_global_var ? target->asm_label : target->name);
+					match(TOKEN_IDENT);
+				}
+				else if (is_ptr && cur_tok.type == TOKEN_IDENT) {
+					Symbol* target = lookup_symbol(cur_tok.lexeme);
+					if (target && (target->type.kind == TYPE_FUNC || (target->is_global_var && target->type.is_array))) {
+						strcpy(init_str_label, target->is_global_var ? target->asm_label : target->name);
+						match(TOKEN_IDENT);
+					}
+					else if (!parse_const_scalar_init(&init_int, &init_float)) {
+						fprintf(stderr, "Semantic Error: Global variable '%s' requires a constant initializer.\n", name);
+						exit(1);
+					}
+				}
 				else if (!parse_const_scalar_init(&init_int, &init_float)) {
 					fprintf(stderr, "Semantic Error: Global variable '%s' requires a constant initializer.\n", name);
 					exit(1);
 				}
 			}
 
-			if (decl_type.is_array && decl_type.dimensions[0] == 0 && !is_file_extern) {
-				fprintf(stderr, "Semantic Error: Array '%s' has incomplete size.\n", name);
-				exit(1);
-			}
-
 			Symbol* existing = lookup_symbol(name);
 			if (existing && existing->is_global_var && existing->scope_level == 0) {
-				if (!is_file_extern && existing->is_extern) {
-					existing->is_extern = 0;
-					existing->is_static = is_file_static;
-					existing->has_init = has_init;
-					existing->init_int = init_int;
-					existing->init_float = init_float;
-					existing->init_elems = init_elems;
-					existing->init_elem_count = init_elem_cnt;
-					existing->type = decl_type;
+				if (!is_file_extern) {
+					if (existing->has_init && has_init) {
+						fprintf(stderr, "Semantic Error: Redefinition of initialized global variable '%s'.\n", name);
+						exit(1);
+					}
+					if (existing->is_extern || (!existing->has_init && has_init)) {
+						existing->is_extern = 0;
+						if (is_file_static) existing->is_static = 1;
+						existing->has_init = has_init;
+						existing->init_int = init_int;
+						existing->init_float = init_float;
+						strcpy(existing->init_str_label, init_str_label);
+						existing->init_elems = init_elems;
+						existing->init_elem_count = init_elem_cnt;
+						if (!(decl_type.is_array && decl_type.dimensions[0] == 0 && existing->type.is_array && existing->type.dimensions[0] > 0)) {
+							existing->type = decl_type;
+						}
+					}
+					else if (existing->type.is_array && existing->type.dimensions[0] == 0 && decl_type.is_array && decl_type.dimensions[0] > 0) {
+						existing->type = decl_type;
+					}
 				}
 			}
 			else {
+				if (decl_type.is_array && decl_type.dimensions[0] == 0 && !is_file_extern && has_init) {
+					fprintf(stderr, "Semantic Error: Array '%s' has incomplete size.\n", name);
+					exit(1);
+				}
 				Symbol* g_sym = (Symbol*)calloc(1, sizeof(Symbol));
 				if (!g_sym) { fprintf(stderr, "Fatal Error: Out of memory.\n"); exit(1); }
 				strcpy(g_sym->name, name);
@@ -1846,6 +2124,7 @@ ASTNode* parse_program(void) {
 				g_sym->has_init = has_init;
 				g_sym->init_int = init_int;
 				g_sym->init_float = init_float;
+				strcpy(g_sym->init_str_label, init_str_label);
 				g_sym->init_elems = init_elems;
 				g_sym->init_elem_count = init_elem_cnt;
 				g_sym->scope_level = 0;
@@ -1914,7 +2193,7 @@ ASTNode* parse_program(void) {
 
 		char p_name[64];
 		int param_stdcall = 0;
-		pt = parse_declarator(pt, p_name, &param_stdcall);
+		pt = parse_declarator_opt(pt, p_name, &param_stdcall, 1);
 
 		while (cur_tok.type == TOKEN_LBRACKET) {
 			match(TOKEN_LBRACKET);
@@ -2136,6 +2415,11 @@ ASTNode* parse_stmt(void) {
 			base_vt = parse_base_type();
 		}
 
+		if (cur_tok.type == TOKEN_SEMI) {
+			match(TOKEN_SEMI);
+			return create_node(AST_VAR_DECL);
+		}
+
 		char name[64];
 		int is_func_stdcall = 0;
 		DataType vt = parse_declarator(base_vt, name, &is_func_stdcall);
@@ -2237,7 +2521,7 @@ ASTNode* parse_stmt(void) {
 						is_brace_or_str_init = 1;
 					}
 					else {
-						dyn_init_expr = parse_expr();
+						dyn_init_expr = parse_assignment();
 					}
 				}
 			}			
@@ -2491,30 +2775,7 @@ ASTNode* parse_stmt(void) {
 	if (cur_tok.type == TOKEN_CASE) {
 		ASTNode* n = create_node(AST_CASE);
 		match(TOKEN_CASE);
-		int sign = 1;
-		if (cur_tok.type == TOKEN_MINUS) {
-			sign = -1;
-			match(TOKEN_MINUS);
-		}
-		if (cur_tok.type == TOKEN_INT_LIT) {
-			n->int_val = sign * cur_tok.int_val;
-			match(TOKEN_INT_LIT);
-		}
-		else if (cur_tok.type == TOKEN_IDENT) {
-			Symbol* sym = lookup_symbol(cur_tok.lexeme);
-			if (sym && sym->is_enum_const) {
-				n->int_val = sign * sym->init_int;
-				match(TOKEN_IDENT);
-			}
-			else {
-				fprintf(stderr, "Syntax Error: C89 requires case labels to be constant integer expressions.\n");
-				exit(1);
-			}
-		}
-		else {
-			fprintf(stderr, "Syntax Error: C89 requires case labels to be constant integer literals.\n");
-			exit(1);
-		}
+		n->int_val = parse_const_int_expr("case label");
 		match(TOKEN_COLON);
 		return n;
 	}

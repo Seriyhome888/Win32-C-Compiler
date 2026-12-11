@@ -985,6 +985,14 @@ void emit_and_rr(HwReg dst, HwReg src) {
 	if (current_mode == EMIT_MODE_ASM) printf("    and %s, %s\n", gpr32[dst], gpr32[src]);
 	else { buf_push_u8(&text_buf, 0x21); obj_emit_modrm_reg((int)src, (int)dst); }
 }
+void emit_and_ri(HwReg dst, int imm) {
+	if (current_mode == EMIT_MODE_ASM) printf("    and %s, 0%Xh\n", gpr32[dst], (unsigned int)imm);
+	else {
+		buf_push_u8(&text_buf, 0x81);
+		obj_emit_modrm_reg(4, (int)dst);
+		buf_push_u32(&text_buf, (unsigned int)imm);
+	}
+}
 void emit_or_rr(HwReg dst, HwReg src) {
 	if (current_mode == EMIT_MODE_ASM) printf("    or %s, %s\n", gpr32[dst], gpr32[src]);
 	else { buf_push_u8(&text_buf, 0x09); obj_emit_modrm_reg((int)src, (int)dst); }
@@ -1004,6 +1012,14 @@ void emit_shl_ri(HwReg dst, int imm) {
 void emit_shl_cl(HwReg dst) {
 	if (current_mode == EMIT_MODE_ASM) printf("    shl %s, cl\n", gpr32[dst]);
 	else { buf_push_u8(&text_buf, 0xD3); obj_emit_modrm_reg(4, (int)dst); }
+}
+void emit_shr_ri(HwReg dst, int imm) {
+	if (current_mode == EMIT_MODE_ASM) printf("    shr %s, %d\n", gpr32[dst], imm);
+	else {
+		buf_push_u8(&text_buf, 0xC1);
+		obj_emit_modrm_reg(5, (int)dst);
+		buf_push_u8(&text_buf, (unsigned char)(imm & 0xFF));
+	}
 }
 void emit_shr_cl(HwReg dst) {
 	if (current_mode == EMIT_MODE_ASM) printf("    shr %s, cl\n", gpr32[dst]);

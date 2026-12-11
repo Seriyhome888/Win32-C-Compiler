@@ -121,25 +121,73 @@ Token next_token(void) {
 		break;
 	}
 
-	if (ch == '"') { // String Literals
-		ch = fgetc(src_file);
+	if (ch == '"') { // String Literals (with C89 adjacent literal concatenation)
 		int len = 0;
-		while (ch != '"' && ch != EOF) {
-			if (ch == '\\') {
-				int decoded = parse_escape_sequence();
-				if (len < 511) tok.lexeme[len++] = (char)decoded;
-				continue;
-			}
-			if (len < 511) tok.lexeme[len++] = (char)ch;
+		while (1) {
 			ch = fgetc(src_file);
-		}
-		if (ch != '"') {
-			fprintf(stderr, "Lexical Error: Unterminated string literal.\n");
-			exit(1);
+			while (ch != '"' && ch != EOF) {
+				if (ch == '\\') {
+					int decoded = parse_escape_sequence();
+					if (len < 511) tok.lexeme[len++] = (char)decoded;
+					continue;
+				}
+				if (len < 511) tok.lexeme[len++] = (char)ch;
+				ch = fgetc(src_file);
+			}
+			if (ch != '"') {
+				fprintf(stderr, "Lexical Error: Unterminated string literal.\n");
+				exit(1);
+			}
+			ch = fgetc(src_file);
+
+			long snap_pos = ftell(src_file);
+			int snap_ch = ch;
+			int snap_line = lexer_line;
+			int found_next_str = 0;
+			while (1) {
+				while (isspace((unsigned char)ch)) {
+					if (ch == '\n') lexer_line++;
+					ch = fgetc(src_file);
+				}
+				if (ch == '/') {
+					int nch = fgetc(src_file);
+					if (nch == '*') {
+						int closed = 0;
+						ch = fgetc(src_file);
+						while (ch != EOF) {
+							if (ch == '\n') lexer_line++;
+							if (ch == '*') {
+								ch = fgetc(src_file);
+								if (ch == '/') { closed = 1; ch = fgetc(src_file); break; }
+							}
+							else {
+								ch = fgetc(src_file);
+							}
+						}
+						if (!closed) {
+							fprintf(stderr, "Lexical Error: Unexpected EOF inside block comment.\n");
+							exit(1);
+						}
+						continue;
+					}
+					else if (nch == '/') {
+						while (ch != '\n' && ch != EOF) ch = fgetc(src_file);
+						continue;
+					}
+					break;
+				}
+				if (ch == '"') found_next_str = 1;
+				break;
+			}
+			if (!found_next_str) {
+				fseek(src_file, snap_pos, SEEK_SET);
+				ch = snap_ch;
+				lexer_line = snap_line;
+				break;
+			}
 		}
 		tok.lexeme[len] = '\0';
 		tok.int_val = len; // Preserve exact byte length including embedded '\0'
-		ch = fgetc(src_file);
 		tok.type = TOKEN_STRING;
 		return tok;
 	}
@@ -421,6 +469,41 @@ Token next_token(void) {
 	case '.':
 	{
 		int next1 = fgetc(src_file);
+		if (isdigit((unsigned char)next1)) {
+			int i = 0;
+			tok.lexeme[i++] = '.';
+			ch = next1;
+			while (isdigit((unsigned char)ch)) {
+				if (i < 500) tok.lexeme[i++] = (char)ch;
+				ch = fgetc(src_file);
+			}
+			if (ch == 'e' || ch == 'E') {
+				if (i < 500) tok.lexeme[i++] = (char)ch;
+				ch = fgetc(src_file);
+				if (ch == '+' || ch == '-') {
+					if (i < 500) tok.lexeme[i++] = (char)ch;
+					ch = fgetc(src_file);
+				}
+				if (!isdigit((unsigned char)ch)) {
+					fprintf(stderr, "Lexical Error: Exponent has no digits.\n");
+					exit(1);
+				}
+				while (isdigit((unsigned char)ch)) {
+					if (i < 500) tok.lexeme[i++] = (char)ch;
+					ch = fgetc(src_file);
+				}
+			}
+			tok.lexeme[i] = '\0';
+			tok.float_val = atof(tok.lexeme);
+			tok.type = TOKEN_DOUBLE_LIT;
+			if (ch == 'f' || ch == 'F' || ch == 'l' || ch == 'L') {
+				if (ch == 'f' || ch == 'F') tok.type = TOKEN_FLOAT_LIT;
+				if (i < 500) tok.lexeme[i++] = (char)ch;
+				tok.lexeme[i] = '\0';
+				ch = fgetc(src_file);
+			}
+			return tok;
+		}
 		if (next1 == '.') {
 			int next2 = fgetc(src_file);
 			if (next2 == '.') {

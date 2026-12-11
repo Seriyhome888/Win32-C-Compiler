@@ -60,6 +60,8 @@ typedef struct DataType {
 	int is_array;
 	int dimensions[8];
 	int dim_count;
+	int bit_width;               // 0 = regular field/type, 1..32 = bit-field width in bits
+	int bit_offset;              // Bit position within storage unit (LSB = 0)
 } DataType;
 
 typedef enum {
@@ -71,6 +73,7 @@ typedef enum {
 	AST_SWITCH, AST_CASE, AST_DEFAULT,
 	AST_POST_INC, AST_POST_DEC,
 	AST_TERNARY,
+	AST_COMMA,
 	AST_INIT_LIST,
 	AST_GOTO,   /* goto label; */
 	AST_LABEL,  /* label: <stmt>  (node->name = label, node->left = stmt) */
@@ -171,6 +174,9 @@ void emit_external_declarations(void);
 void emit_global_variables(void);
 
 DataType make_pointer_to(DataType target);
+
+int gen_label(void);
+void add_buffered_string(int id, const char* str, int len);
 
 void reset_codegen_state(void);
 void reset_compiler_state(void);

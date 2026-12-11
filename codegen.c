@@ -121,6 +121,9 @@ void emit_global_variables(void) {
 			}
 
 			if (sym->type.is_array || sym->type.kind == TYPE_STRUCT || sym->type.kind == TYPE_UNION) {
+				if (sym->type.is_array && sym->type.dimensions[0] == 0) {
+					sym->type.dimensions[0] = 1;
+				}
 				int total_bytes = get_type_size(sym->type);
 				if (sym->init_elem_count > 0) {
 					int has_relocs = 0;
@@ -260,7 +263,19 @@ static int is_int_scalar(DataType t) {
 	return ((t.kind == TYPE_INT || t.kind == TYPE_SHORT || t.kind == TYPE_CHAR) && t.base_type == NULL && !t.is_array);
 }
 
+static void emit_bitfield_normalize(HwReg reg, DataType t) {
+	if (t.bit_width <= 0 || t.bit_width >= 32) return;
+	int shift = 32 - t.bit_width;
+	emit_shl_ri(reg, shift);
+	if (t.is_unsigned) emit_shr_ri(reg, shift);
+	else               emit_sar_ri(reg, shift);
+}
+
 static void emit_narrow_extend(HwReg reg, DataType t) {
+	if (t.bit_width > 0) {
+		emit_bitfield_normalize(reg, t);
+		return;
+	}
 	if (is_char_scalar(t)) {
 		if (t.is_unsigned) emit_movzx_rr(reg, reg, 1);
 		else               emit_movsx_rr(reg, reg, 1);
@@ -318,9 +333,45 @@ static void emit_scalar_load_mem(HwReg hw_reg, DataType t, MemAddr addr) {
 	else {
 		emit_mov_rm(hw_reg, addr, 4);
 	}
+	if (t.bit_width > 0 && t.bit_width < 32) {
+		int left_shift = 32 - (t.bit_offset + t.bit_width);
+		if (left_shift > 0) emit_shl_ri(hw_reg, left_shift);
+		if (t.is_unsigned) emit_shr_ri(hw_reg, 32 - t.bit_width);
+		else               emit_sar_ri(hw_reg, 32 - t.bit_width);
+	}
 }
 
 static void emit_scalar_store_mem(HwReg hw_reg, DataType t, MemAddr addr) {
+	if (t.bit_width > 0 && t.bit_width < 32) {
+		unsigned int field_mask = ((unsigned int)1 << t.bit_width) - (unsigned int)1;
+		unsigned int clear_mask = ~(field_mask << t.bit_offset);
+		emit_push_r(HW_ESI);
+		emit_push_r(HW_EDI);
+		if (is_char_scalar(t))       emit_movzx_rm(HW_ESI, addr, 1);
+		else if (is_short_scalar(t)) emit_movzx_rm(HW_ESI, addr, 2);
+		else                         emit_mov_rm(HW_ESI, addr, 4);
+		emit_and_ri(HW_ESI, (int)clear_mask);
+		emit_mov_rr(HW_EDI, hw_reg);
+		emit_and_ri(HW_EDI, (int)field_mask);
+		if (t.bit_offset > 0) emit_shl_ri(HW_EDI, t.bit_offset);
+		emit_or_rr(HW_ESI, HW_EDI);
+		if (is_char_scalar(t)) {
+			emit_lea_rm(HW_EDI, addr);
+			emit_push_r(HW_EAX);
+			emit_mov_rr(HW_EAX, HW_ESI);
+			emit_mov_mr(mem_reg(HW_EDI, 0), HW_EAX, 1);
+			emit_pop_r(HW_EAX);
+		}
+		else if (is_short_scalar(t)) {
+			emit_mov_mr(addr, HW_ESI, 2);
+		}
+		else {
+			emit_mov_mr(addr, HW_ESI, 4);
+		}
+		emit_pop_r(HW_EDI);
+		emit_pop_r(HW_ESI);
+		return;
+	}
 	if (is_char_scalar(t)) {
 		emit_mov_mr(addr, hw_reg, 1);
 	}
@@ -875,10 +926,15 @@ static void emit_inc_dec(ASTNode* node, int is_inc, int is_postfix) {
 	hw_addr = ensure_register_loaded(v_addr);
 	reg_map[hw_val] = 1;
 	emit_scalar_store_mem(hw_val, val_type, mem_reg(hw_addr, 0));
+	if (!is_postfix && val_type.bit_width > 0) {
+		emit_bitfield_normalize(hw_val, val_type);
+	}
 	free_register(v_addr);
 	if (is_postfix) free_register(v_val);
 	node->int_val = v_ret;
 	node->type = val_type;
+	node->type.bit_width = 0;
+	node->type.bit_offset = 0;
 }
 static int emit_dot_base_address(ASTNode* member_node, int* out_total_offset, DataType* out_type) {
 	ASTNode* root = member_node;
@@ -952,9 +1008,51 @@ static void emit_cond_branch(ASTNode* cond_expr, int target_lbl, int jump_if_zer
 		free_register(cond_expr->int_val);
 	}
 }
+static void collect_switch_cases(ASTNode* node, HwReg hw_cond, int* l_default) {
+	ASTNode* cur = node;
+	while (cur) {
+		if (cur->kind == AST_CASE) {
+			cur->op = gen_label();
+			emit_cmp_ri(hw_cond, cur->int_val);
+			emit_jcc(CC_E, cur->op);
+		}
+		else if (cur->kind == AST_DEFAULT) {
+			cur->op = gen_label();
+			*l_default = cur->op;
+		}
+		else if (cur->kind == AST_SWITCH) {
+			/* Nested switch manages its own case/default labels. */
+		}
+		else if (cur->kind == AST_BLOCK || cur->kind == AST_WHILE ||
+				 cur->kind == AST_DO_WHILE || cur->kind == AST_FOR) {
+			collect_switch_cases(cur->body, hw_cond, l_default);
+		}
+		else if (cur->kind == AST_IF) {
+			collect_switch_cases(cur->body, hw_cond, l_default);
+			if (cur->else_body) {
+				collect_switch_cases(cur->else_body, hw_cond, l_default);
+			}
+		}
+		else if (cur->kind == AST_LABEL) {
+			if (cur->left) {
+				collect_switch_cases(cur->left, hw_cond, l_default);
+			}
+		}
+		cur = cur->next;
+	}
+}
+
 void emit_code(ASTNode* node) {
 	if (!node) return;
 	switch (node->kind) {
+	case AST_COMMA: {
+		emit_code(node->left);
+		free_expr_result(node->left);
+		emit_code(node->right);
+		node->int_val = node->right->int_val;
+		node->type = node->right->type;
+		break;
+	}
 	case AST_TERNARY: {
 		int l_false = gen_label();
 		int l_end = gen_label();
@@ -1585,6 +1683,7 @@ void emit_code(ASTNode* node) {
 				HwReg hw_rv = ensure_register_loaded(rv);
 				reg_map[hw_addr] = 1;
 				emit_scalar_store_mem(hw_rv, node->left->type, mem_reg(hw_addr, 0));
+				if (node->left->type.bit_width > 0) emit_bitfield_normalize(hw_rv, node->left->type);
 			}
 			free_register(addr_node->int_val);
 		}
@@ -1605,6 +1704,7 @@ void emit_code(ASTNode* node) {
 					HwReg hw_rv = ensure_register_loaded(rv);
 					reg_map[hw_ptr] = 1;
 					emit_scalar_store_mem(hw_rv, target_type, addr);
+					if (target_type.bit_width > 0) emit_bitfield_normalize(hw_rv, target_type);
 				}
 				free_register(node->left->left->int_val);
 			}
@@ -1622,6 +1722,7 @@ void emit_code(ASTNode* node) {
 						HwReg hw_rv = ensure_register_loaded(rv);
 						reg_map[hw_arr_base] = 1;
 						emit_scalar_store_mem(hw_rv, target_type, addr);
+						if (target_type.bit_width > 0) emit_bitfield_normalize(hw_rv, target_type);
 					}
 					free_register(v_arr_base);
 				}
@@ -1640,6 +1741,7 @@ void emit_code(ASTNode* node) {
 					else {
 						HwReg hw_rv = ensure_register_loaded(rv);
 						emit_scalar_store_mem(hw_rv, target_type, addr);
+						if (target_type.bit_width > 0) emit_bitfield_normalize(hw_rv, target_type);
 					}
 				}
 			}
@@ -1661,6 +1763,8 @@ void emit_code(ASTNode* node) {
 			free_register(v_ad);
 		}
 		node->type = node->left->type;
+		node->type.bit_width = 0;
+		node->type.bit_offset = 0;
 		node->int_val = rv;
 		break;
 	}
@@ -1872,6 +1976,8 @@ void emit_code(ASTNode* node) {
 		free_register(v_addr);
 		node->int_val = v_val;
 		node->type = lhs_type;
+		node->type.bit_width = 0;
+		node->type.bit_offset = 0;
 		break;
 	}
 	case AST_UNOP: {
@@ -2140,7 +2246,7 @@ void emit_code(ASTNode* node) {
 			if (s->kind == AST_CALL || s->kind == AST_BINOP || s->kind == AST_LITERAL ||
 				s->kind == AST_IDENT || s->kind == AST_ASSIGN || s->kind == AST_COMPOUND_ASSIGN ||
 				s->kind == AST_UNOP || s->kind == AST_POST_INC || s->kind == AST_POST_DEC ||
-				s->kind == AST_TERNARY) {
+				s->kind == AST_TERNARY || s->kind == AST_COMMA) {
 				free_expr_result(s);
 			}
 			reset_register_pool();
@@ -2623,6 +2729,8 @@ void emit_code(ASTNode* node) {
 			}
 			else {
 				emit_scalar_load_mem(hw_ptr, target_type, addr);
+				target_type.bit_width = 0;
+				target_type.bit_offset = 0;
 				node->int_val = node->left->int_val;
 			}
 			node->type = target_type;
@@ -2646,6 +2754,8 @@ void emit_code(ASTNode* node) {
 				}
 				else {
 					emit_scalar_load_mem(hw_arr_base, target_type, addr);
+					target_type.bit_width = 0;
+					target_type.bit_offset = 0;
 					node->int_val = v_arr_base;
 				}
 			}
@@ -2673,6 +2783,8 @@ void emit_code(ASTNode* node) {
 					int v = allocate_register();
 					HwReg hw = ensure_register_loaded(v);
 					emit_scalar_load_mem(hw, target_type, addr);
+					target_type.bit_width = 0;
+					target_type.bit_offset = 0;
 					node->int_val = v;
 				}
 			}
@@ -2702,10 +2814,18 @@ void emit_code(ASTNode* node) {
 				node->left->kind == AST_LITERAL || node->left->kind == AST_IDENT ||
 				node->left->kind == AST_ASSIGN || node->left->kind == AST_COMPOUND_ASSIGN ||
 				node->left->kind == AST_UNOP || node->left->kind == AST_POST_INC ||
-				node->left->kind == AST_POST_DEC || node->left->kind == AST_TERNARY) {
+				node->left->kind == AST_POST_DEC || node->left->kind == AST_TERNARY ||
+				node->left->kind == AST_COMMA) {
 				free_expr_result(node->left);
 			}
 		}
+		break;
+	}
+
+	case AST_CASE:
+	case AST_DEFAULT: {
+		reset_register_pool();
+		emit_label(node->op);
 		break;
 	}
 
@@ -2718,33 +2838,13 @@ void emit_code(ASTNode* node) {
 		emit_code(node->left);
 		HwReg hw_cond = ensure_register_loaded(node->left->int_val);
 		emit_comment("--- BEGIN SWITCH JUMP CASCADE ---");
-		ASTNode* s = (node->body && node->body->kind == AST_BLOCK) ? node->body->body : node->body;
-		while (s) {
-			if (s->kind == AST_CASE) {
-				s->op = gen_label();
-				emit_cmp_ri(hw_cond, s->int_val);
-				emit_jcc(CC_E, s->op);
-			}
-			else if (s->kind == AST_DEFAULT) {
-				s->op = gen_label();
-				l_default = s->op;
-			}
-			s = s->next;
-		}
+		collect_switch_cases(node->body, hw_cond, &l_default);
 		free_register(node->left->int_val);
 		if (l_default != -1) emit_jmp(l_default);
 		else                 emit_jmp(l_end);
 		emit_comment("--- BEGIN SWITCH BODY EXECUTION ---");
-		s = (node->body && node->body->kind == AST_BLOCK) ? node->body->body : node->body;
-		while (s) {
-			if (s->kind == AST_CASE || s->kind == AST_DEFAULT) {
-				emit_label(s->op);
-			}
-			else {
-				emit_code(s);
-				free_expr_result(s);
-			}
-			s = s->next;
+		if (node->body) {
+			emit_code(node->body);
 		}
 		emit_label(l_end);
 		loop_stack_top--;
